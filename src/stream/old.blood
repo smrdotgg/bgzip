@@ -148,15 +148,8 @@ priv fn zip_member(
 }
 
 /// Pass over `size` bytes.
-pub fn skip(mut input: Input, size: u64) needs { std.os.Libc } fails { Fault } {
-    let left = size
-    while left > 0 {
-        input.need(1)?
-        let n = std.num.min<u64>(left, input.len - input.at)
-        if n == 0 { fail .Truncated }
-        input.at += n
-        left -= n
-    }
+priv fn skip(mut input: Input, size: u64) needs { std.os.Libc } fails { Fault } {
+    if input.pass(size)? > 0 { fail .Truncated }
 }
 
 priv fn stored(mut input: Input, mut output: Output, size: u64) -> Plain needs { std.os.Libc, std.sys.Signals } fails { Fault } {

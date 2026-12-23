@@ -78,7 +78,7 @@ pub fn zstd(data: [u8], level: u64) -> Timing fails { bgzip.zstd.Error } {
         let t = std.perf.now_ns()
         let known: Option<u64> = .Some(data.len())
         size = bgzip.zstd.write_frame_header(mut out, p.window_log, known, true)
-        size += e.compress(data, 0, data.len(), true, mut out[size..out.len()])
+        size += e.compress(data, 0, data.len(), true, mut out[size..out.len()], .None, [])
         let h = std.hash.Xxh64.new(0)
         h.update(data)
         std.bytes.store_u32_le(mut out.items, size, (h.finish() & 0xffff_ffff).to_u32())

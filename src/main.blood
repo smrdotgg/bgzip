@@ -58,27 +58,26 @@ priv fn as_gzip(program: str, first: str, words: Vec<Vec<u8>>) -> u8 needs { bgz
 priv fn as_zstd(name: str, words: Vec<Vec<u8>>) -> u8 needs { bgzip.files.System } {
     let args = bgzip.zstd_cli.Args.named(name)
     if variable("ZSTD_CLEVEL") is .Some(v) {
-        let text = bgzip.cli.text(v)
-        let level: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
-        if level is .Some(n) { args.set_level(n) }
-        else { std.sys.Stdio.eprintln("Ignore environment variable setting ZSTD_CLEVEL=$text: not a valid integer value ") }
+        if bgzip.zstd_cli.from_variable("ZSTD_CLEVEL", v, true) is .Some(n) { args.set_level(n) }
     }
     if variable("ZSTD_NBTHREADS") is .Some(v) {
-        let text = bgzip.cli.text(v)
-        let threads: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
-        if threads is .Some(n) { args.threads = n }
-        else { std.sys.Stdio.eprintln("Ignore environment variable setting ZSTD_NBTHREADS=$text: not a valid unsigned value ") }
+        if bgzip.zstd_cli.from_variable("ZSTD_NBTHREADS", v, false) is .Some(n) { args.threads = n.to_u64() }
     }
     let wrong: Option<bgzip.zstd_cli.Usage> = try { args.read(words)?; .None } catch { e => .Some(e) }
     if wrong is .Some(e) {
         std.sys.Stdio.eprintln(if e.message == "" { "Incorrect parameters \n${bgzip.zstd_cli.help(false)}" } else { e.message })
         return e.status
     }
-    match args.mode {
+    let status = match args.mode {
         .Help => print(bgzip.zstd_cli.help(true)),
         .ShortHelp => print(bgzip.zstd_cli.help(false)),
         .Version => print(if args.loud < 2 { "${bgzip.zstd_cli.LIKE}\n" } else { "${bgzip.zstd_cli.banner()}\n" }),
         .Bench => bgzip.zstd_cli.bench(args),
         _ => bgzip.zstd_cli.run(mut args),
     }
+    if args.pause {
+        std.sys.Stdio.eprintln("Press enter to continue... ")
+        let _ = bgzip.terminal.answer()
+    }
+    status
 }

@@ -55,12 +55,14 @@ pub fn Decoder.new() -> Decoder {
 }
 
 /// Get ready for the blocks after the frame header `h`. Without `check`, a checksum is passed over.
-pub fn Decoder.start(mut d: Decoder, h: FrameHeader, check: bool) {
+/// The caller puts the content of a `dictionary` into the output buffer, right before the data.
+pub fn Decoder.start(mut d: Decoder, h: FrameHeader, check: bool, dictionary: Option<view Dictionary> = .None) {
     d.tables.huf.ready = false
     d.tables.seq.ll_log = UNSET
     d.tables.seq.of_log = UNSET
     d.tables.seq.ml_log = UNSET
     d.tables.reps = Reps.new()
+    if dictionary is .Some(from) { decode_from(mut d.tables, from) }
     d.phase = .Blocks
     d.frame = h
     d.check = check
@@ -70,9 +72,10 @@ pub fn Decoder.start(mut d: Decoder, h: FrameHeader, check: bool) {
 
 /// Decode blocks from `input[at..]` to `out[pos..]`, moving both along, until something runs out.
 ///
-/// `out` is a ring. Start a frame with `pos` and `wrapped` at 0. When less than `OUT_ROOM` is left
+/// `out` is a ring. Start a frame with `pos` at 0, or after the dictionary, and `wrapped` at 0. When less than `OUT_ROOM` is left
 /// at the end of `out`, set `wrapped` to `pos`, set `pos` to 0 and carry on: matches then find
-/// older output just before `wrapped`. `out` needs `ring_size(window)` bytes for that.
+/// older output just before `wrapped`. `out` needs `ring_size(window)` bytes for that, besides the
+/// dictionary.
 ///
 /// It also stops at the first block that ends at `pause` or later, so that a caller can use the
 /// output while it's still in cache.

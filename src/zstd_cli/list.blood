@@ -8,16 +8,16 @@ priv struct Listing {
     packed: u64 = 0
     /// The size of the data, if every frame says so.
     plain: Option<u64> = .Some(0)
-    checked: bool = true
+    checked: bool = false
     checksum: Option<u32> = .None
     window: u64 = 0
     dictionary: u32 = 0
     end: End = .Whole
 }
 
-/// How a file ends: well, too soon, or in something else.
+/// How a file ends: well, inside a frame, after less data than it says, or in something else.
 @derive(Copy, Eq)
-priv enum End { Whole, Cut, Foreign }
+priv enum End { Whole, Cut, Short, Foreign }
 
 /// Print a table of all files, or with `-v` more about each. Returns the exit status.
 priv fn list(a: Args) -> u8 needs { std.sys.Host, std.os.Libc } {
@@ -29,15 +29,16 @@ priv fn list(a: Args) -> u8 needs { std.sys.Host, std.os.Libc } {
     let bad = false
     let text = std.bytes.Bytes.new()
     if a.loud < 3 { text.push_str("Frames  Skips  Compressed  Uncompressed  Ratio  Check  Filename\n") }
-    let sum = Listing { path: [] }
+    let sum = Listing { path: [], checked: true }
     let count: u64 = 0
     for path in a.files {
-        let l = try { look(path)? } catch {
+        let l = try { look(a, path)? } catch {
             _ => { tell(a, 1, around("Error : ", path, " is not a file ")); bad = true; continue }
         }
         bad = bad || !(l.end is .Whole)
-        if l.end is .Foreign {
-            text.push_bytes(around("File \"", path, "\" not compressed by zstd \n").view_of())
+        if l.end is .Foreign || l.end is .Short {
+            let what = if l.end is .Short { "is truncated" } else { "not compressed by zstd" }
+            text.push_bytes(around("File \"", path, "\" $what \n${if a.loud >= 3 { "\n" } else { "" }}").view_of())
             continue
         }
         if l.end is .Cut { tell(a, 1, around("Error while parsing \"", path, "\" ")) }
@@ -58,7 +59,7 @@ priv fn list(a: Args) -> u8 needs { std.sys.Host, std.os.Libc } {
 }
 
 priv fn row(a: Args, l: Listing, name: [u8], mut text: std.bytes.Bytes) {
-    text.push_str("${bgzip.terminal.right("${l.frames}", 6)}  ${bgzip.terminal.right("${l.skipped}", 5)}  ${size(a, l.packed, 4)}  ")
+    text.push_str("${bgzip.terminal.right("${l.frames + l.skipped}", 6)}  ${bgzip.terminal.right("${l.skipped}", 5)}  ${size(a, l.packed, 4)}  ")
     if l.plain is .Some(n) {
         let ratio = if l.packed == 0 { "0.000" } else { bgzip.terminal.ratio(n, l.packed, 3) }
         text.push_str("  ${size(a, n, 4)}  ${bgzip.terminal.right(ratio, 5)}")
@@ -86,33 +87,65 @@ priv fn details(l: Listing, mut text: std.bytes.Bytes) {
     text.push_str("\n\n")
 }
 
-/// Go through the frames of a file without decoding them.
-priv fn look(path: [u8]) -> Listing needs { std.os.Libc } fails { std.os.Errno } {
+/// Go through the frames of a file without decoding them, telling what's wrong with it.
+priv fn look(a: Args, path: [u8]) -> Listing needs { std.sys.Stdio, std.os.Libc } fails { std.os.Errno } {
     let st = std.os.stat_bytes(path)?
     if bgzip.disk.kind(st) != bgzip.disk.FILE { fail std.os.Errno { code: std.os.EINVAL } }
     let file = bgzip.disk.open(path, true)?
     defer std.os.close_quiet(move file)
     let l = Listing { path: path.to_vec(), packed: std.sys.stat_size(st).to_u64() }
     let input = bgzip.stream.Input.for_decompress(file.borrow().raw_fd())
+    l.end = try { l.frames_of(a, mut input)? } catch { _ => { note(a, 1, "Error: could not decode frame header "); .Cut } }
+    l
+}
+
+priv fn Listing.frames_of(mut l: Listing, a: Args, mut input: bgzip.stream.Input) -> End
+    needs { std.sys.Stdio, std.os.Libc } fails { bgzip.stream.Fault }
+{
     loop {
-        let start = try { bgzip.stream.next_frame(mut input)? } catch { _ => { l.end = .Foreign; return l } }
-        try {
-            match start {
-                .None => { return l }
-                .Some(.Skippable { size, .. }) => {
-                    bgzip.stream.skip(mut input, size)?
-                    l.skipped += 1
-                }
-                .Some(.Frame(h)) => {
-                    l.window = h.window
-                    l.dictionary = h.dictionary
-                    l.checked = l.checked && h.checksum
-                    l.plain = if l.plain is .Some(x) && h.content_size is .Some(y) { .Some(x + y) } else { .None }
-                    l.checksum = bgzip.stream.skip_blocks(mut input, h.checksum)?
-                    l.frames += 1
-                }
-                .Some(.Short) => { l.end = .Foreign; return l }
+        let start = try { bgzip.stream.next_frame(mut input)? } catch {
+            e => {
+                if !(e is .Zstd { error: .NotZstd }) { fail e }
+                if input.ready() < 6 { note(a, 1, "Error: reached end of file with incomplete frame ") }
+                return .Foreign
             }
-        } catch { _ => { l.end = .Cut; return l } }
+        }
+        let missing: u64 = 0
+        match start {
+            .None => {
+                if l.packed > 0 { return .Whole }
+                note(a, 1, "Error: reached end of file with incomplete frame ")
+                return .Foreign
+            }
+            .Some(.Short) => {
+                if input.ready() < 6 { note(a, 1, "Error: reached end of file with incomplete frame "); return .Foreign }
+                note(a, 1, "Error: could not decode frame header ")
+                l.plain = .None
+                return .Cut
+            }
+            .Some(.Skippable { size, .. }) => {
+                missing = input.pass(size)?
+                if missing == 0 { l.skipped += 1 }
+            }
+            .Some(.Frame(h)) => {
+                l.window = h.window
+                l.dictionary = h.dictionary
+                l.plain = if l.plain is .Some(x) && h.content_size is .Some(y) { .Some(x + y) } else { .None }
+                let end = bgzip.stream.skip_blocks(mut input, h.checksum)?
+                if end is .NoBlock { note(a, 1, "Error while reading block header "); return .Cut }
+                l.checked = l.checked || h.checksum
+                match end {
+                    .Checksum(c) => { l.checksum = .Some(c) }
+                    .Short(n) => { missing = n }
+                    .NoChecksum => { note(a, 1, "Error: could not read checksum "); return .Cut }
+                    _ => {}
+                }
+                if missing == 0 { l.frames += 1 }
+            }
+        }
+        if missing > 0 {
+            note(a, 1, "Error: seeked to position ${input.total + missing}, which is beyond file size of ${l.packed}\n ")
+            return .Short
+        }
     }
 }

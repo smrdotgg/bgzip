@@ -38,6 +38,7 @@ head -c 5000 a.gz > cut.gz; { head -c 9000 a.gz; printf 'XXXX'; tail -c +9005 a.
 cat a.gz b.gz > two.gz; cp a.gz t.tgz; cp a.gz s.Z; cp a.gz q-gz; cp a.gz r_z; cp a.gz odd.xyz
 head -c 3000 a.zst > cut.zst; { head -c 3000 a.zst; printf 'XXXX'; tail -c +3005 a.zst; } > bad.zst
 cat a.zst b.zst > two.zst; { cat a.zst; printf junk; } > junk.zst; cp a.zst t.tzst
+cat a | zstd -q > piped.zst; zstd --long=28 -qc < a > big28.zst
 ln -s a link; ln b hard; cp a "sp ace"; cp a -- -dash
 chmod 640 a; chmod 600 b.gz
 touch -d '2001-02-03 04:05:06.789 UTC' a b c d/x a.gz a.zst two.gz nameless.gz
@@ -78,6 +79,9 @@ def tidy(text, folder, marks):
     if ANY in marks:
         return b""
     text = text.replace(folder.encode(), b"DIR").replace(b"\r\n", b"\n")
+    # zstd's usage and the names of the programs.
+    text = re.sub(rb"(Incorrect parameters \n)[^\0]*", rb"\1", text)
+    text = re.sub(rb"\*\*\* .*Zstandard CLI .*\*\*\*\n", b"*** Zstandard CLI ***\n", text)
     if SIZES in marks:
         text = re.sub(rb"-?\d+(\.\d+)?", b"N", text)
         text = re.sub(rb" +", b" ", text)

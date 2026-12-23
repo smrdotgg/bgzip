@@ -54,10 +54,16 @@ pub fn base_name(path: [u8]) -> Vec<u8> {
     path[at..path.len()].to_vec()
 }
 
-/// Make the directory `dir` and those it's in, as far as they're missing.
-pub fn make_dirs(dir: [u8]) needs { std.sys.Fs } {
+/// Make the directory `dir` and those it's in, as far as they're missing. Those after the first
+/// `root` bytes get the permissions of the directories with the rest of the name.
+pub fn make_dirs(dir: [u8], root: u64) needs { std.os.Libc } {
     for i in 1..dir.len() + 1 {
-        if i == dir.len() || dir[i] == '/' { let _ = try std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(dir[0..i])) }
+        if i < dir.len() && dir[i] != '/' { continue }
+        let mode: u32 = 0o755
+        if i > root {
+            mode = try { std.sys.stat_mode(std.os.stat_bytes(dir[root..i])?).to_u32() & 0o7777 } catch { _ => 0o755 }
+        }
+        let _ = try std.os.mkdir_bytes(dir[0..i], mode)
     }
 }
 

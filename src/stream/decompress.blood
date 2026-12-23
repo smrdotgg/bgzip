@@ -15,12 +15,16 @@ pub struct Reading {
     pub zstd: bool = true
     /// The formats gzip reads besides its own.
     pub old: bool = true
+    /// Whether zeros may follow the data. Tapes and some tools add them.
+    pub padded: bool = true
     /// The largest window a Zstandard frame may need, in bytes.
     pub max_window: u64 = 134_217_728
     /// Whether to verify a Zstandard frame's checksum.
     pub check: bool = true
     /// Whether another thread does the writing.
     pub threaded: bool = false
+    /// What Zstandard frames start from.
+    pub dictionary: Option<view bgzip.zstd.Dictionary> = .None
 }
 
 @derive(Copy, Eq)
@@ -145,10 +149,9 @@ priv fn decode(mut input: Input, mut output: Output, how: Reading) -> End needs 
                 zstd_frame(mut unzstd[0], mut input, mut output, mut out, how)?
             }
         }
-        // Tapes and some tools pad with zeros.
         loop {
             input.need(1)?
-            while input.at < input.len && input.buf[input.at] == 0 { input.at += 1 }
+            while how.padded && input.at < input.len && input.buf[input.at] == 0 { input.at += 1 }
             if input.at < input.len || input.ended { break }
         }
         if input.at == input.len { return end }
@@ -231,26 +234,41 @@ pub fn next_frame(mut input: Input) -> Option<bgzip.zstd.FrameStart> needs { std
     .Some(start)
 }
 
-/// Pass over the blocks of a frame. Returns its checksum if it has one.
-pub fn skip_blocks(mut input: Input, checksum: bool) -> Option<u32> needs { std.os.Libc } fails { Fault } {
+/// What comes after the last block of a frame, or what's wrong with the blocks.
+@derive(Copy)
+pub enum Blocks {
+    Checksum(u32)
+    /// The frame has no checksum.
+    None
+    /// The input ends before a block, or before the checksum.
+    NoBlock
+    NoChecksum
+    /// The last block is short of this many bytes.
+    Short(u64)
+}
+
+/// Pass over the blocks of a frame and its checksum, if it has one.
+pub fn skip_blocks(mut input: Input, checksum: bool) -> Blocks needs { std.os.Libc } fails { Fault } {
+    let missing: u64 = 0
     loop {
         input.need(3)?
-        if input.len - input.at < 3 { fail .Truncated }
+        if input.len - input.at < 3 { return .NoBlock }
         let head = std.bytes.load_u16_le(input.buf, input.at).to_u64() | (input.buf[input.at + 2].to_u64() << 16)
         input.at += 3
-        skip(mut input, if ((head >> 1) & 3) == 1 { 1 } else { head >> 3 })?
+        missing = input.pass(if ((head >> 1) & 3) == 1 { 1 } else { head >> 3 })?
         if (head & 1) == 1 { break }
     }
-    if !checksum { return .None }
+    if !checksum { return if missing > 0 { .Short(missing) } else { .None } }
     input.need(4)?
-    if input.len - input.at < 4 { fail .Truncated }
+    if input.len - input.at < 4 { return .NoChecksum }
     input.at += 4
-    .Some(std.bytes.load_u32_le(input.buf, input.at - 4))
+    .Checksum(std.bytes.load_u32_le(input.buf, input.at - 4))
 }
 
 priv fn zstd_frame(
     mut d: bgzip.zstd.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>, how: Reading,
 ) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    let pos: u64 = 0
     loop {
         let start = try { bgzip.zstd.parse_frame(input.buf.view_of()[input.at..input.len])? } catch {
             e => fail .Zstd { error: e }
@@ -258,11 +276,13 @@ priv fn zstd_frame(
         match start {
             .Frame(h) => {
                 input.at += h.len
-                if h.dictionary != 0 { fail .Zstd { error: .NeedsDictionary } }
-                if h.window > how.max_window { fail .Zstd { error: .WindowTooLarge { size: h.window } } }
-                d.start(h, how.check)
-                let size = bgzip.zstd.ring_size(h.window)
+                if h.dictionary != 0 && !(how.dictionary is .Some(d) && d.id == h.dictionary) { fail .Zstd { error: .NeedsDictionary } }
+                if h.window > how.max_window && (h.content_size ?? std.u64.MAX) > bgzip.zstd.MAX_BLOCK { fail .Zstd { error: .WindowTooLarge { size: h.window } } }
+                d.start(h, how.check, how.dictionary)
+                if how.dictionary is .Some(from) { pos = from.content.len() }
+                let size = pos + bgzip.zstd.ring_size(h.window)
                 if out.len() < size { out = std.Vec.zeroed_u8(size) }
+                if how.dictionary is .Some(from) { let _ = std.slice.copy_bytes(mut out[0..pos], from.content) }
                 break
             }
             .Skippable { len, size } => {
@@ -275,7 +295,6 @@ priv fn zstd_frame(
             }
         }
     }
-    let pos: u64 = 0
     let wrapped: u64 = 0
     loop {
         let from = pos

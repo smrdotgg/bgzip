@@ -72,6 +72,22 @@ pub fn Input.need(mut i: Input, want: u64) needs { std.os.Libc } fails { Fault }
     }
 }
 
+/// How many bytes are there to be read right now.
+pub fn Input.ready(i: Input) -> u64 { i.len - i.at }
+
+/// Pass over `size` bytes. Returns how many of them there weren't.
+pub fn Input.pass(mut i: Input, size: u64) -> u64 needs { std.os.Libc } fails { Fault } {
+    let left = size
+    while left > 0 {
+        i.need(1)?
+        let n = std.num.min<u64>(left, i.len - i.at)
+        if n == 0 { return left }
+        i.at += n
+        left -= n
+    }
+    0
+}
+
 /// Fill `into` from the input, past the buffer where possible. Returns fewer bytes than asked
 /// for only at the end.
 pub fn Input.fill(mut i: Input, mut into: [u8]) -> u64 needs { std.os.Libc } fails { Fault } {
