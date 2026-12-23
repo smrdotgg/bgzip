@@ -1,0 +1,47 @@
+/// In-process timings, without file or process overhead.
+namespace bgzip.bench
+
+priv const ROUNDS: u64 = 5
+
+priv fn mb_per_s(bytes: u64, ns: u64) -> u64 { bytes * 1_000 / std.num.max<u64>(ns, 1) }
+
+pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bgzip.inflate.Error } {
+    let data = std.sys.Fs.read(args[0])?
+    for i in 2..args.len() {
+        let level = std.num.parse_u64(args[i]) ?? 6
+        let e = bgzip.deflate.Encoder.new(level)
+        let job: u64 = 1 << 20
+        let out = std.Vec.zeroed_u8(bgzip.deflate.bound(job) * (data.len() / job + 1))
+        let pack: u64 = std.u64.MAX
+        let size: u64 = 0
+        for _ in 0..ROUNDS {
+            let t = std.perf.now_ns()
+            size = 0
+            let at: u64 = 0
+            while at < data.len() {
+                let end = std.num.min<u64>(at + job, data.len())
+                size += e.compress(data, at, end, end == data.len(), mut out[size..out.len()])
+                at = end
+            }
+            pack = std.num.min<u64>(pack, std.perf.now_ns() - t)
+        }
+        let d = bgzip.inflate.Decoder.new()
+        let window = std.Vec.zeroed_u8(32_768 + 524_288)
+        let unpack: u64 = std.u64.MAX
+        for _ in 0..ROUNDS {
+            let t = std.perf.now_ns()
+            d.reset()
+            let at: u64 = 0
+            let pos: u64 = 0
+            loop {
+                let status = d.run(out[0..size], mut at, true, mut window, mut pos, 0)?
+                if status is .Done { break }
+                window.copy_within(0, pos - 32_768, 32_768)
+                pos = 32_768
+            }
+            unpack = std.num.min<u64>(unpack, std.perf.now_ns() - t)
+        }
+        let line = "deflate $level: $size bytes, ${mb_per_s(data.len(), pack)} MB/s, inflate ${mb_per_s(data.len(), unpack)} MB/s\n"
+        std.sys.Stdio.write_out(line)?
+    }
+}

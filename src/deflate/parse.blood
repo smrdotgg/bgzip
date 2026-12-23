@@ -33,26 +33,29 @@ priv struct Limits { depth: u64, nice: u64, max: u64 }
 /// Enter `pos` into the chains and look for a match longer than `best`, nearest first. Returns
 /// a match of length `best` and distance 0 when there is none.
 ///
-/// `table` holds three tables of positions: `CHAIN` gives, for each position in the window, the
-/// previous one with the same 4-byte hash; `HASH4` and `HASH3` give the newest position for each
-/// hash. Position 0 doubles as "empty", so the first byte of the data is never matched.
+/// `table` holds three tables of 16-bit positions: `CHAIN` gives, for each position in the
+/// window, the previous one with the same 4-byte hash; `HASH4` and `HASH3` give the newest
+/// position for each hash. Positions count from `base`, which moves up 32 KiB at a time so that
+/// every live one is above 0, and 0 means none.
 @inline(always)
 @overflow(wrap)
-priv fn chain_search(data: [u8], pos: u64, mut table: [u32], best: u64, limits: Limits) -> Match {
+priv fn chain_search(data: [u8], pos: u64, mut base: u64, mut table: [u16; 131_072], best: u64, limits: Limits) -> Match {
     let found = Match { length: best, distance: 0 }
     let len = data.len()
-    if table.len() < CHAIN_TABLE || limits.max < 5 || len < 8 || pos > len - 8 { return found }
+    if limits.max < 5 || len < 8 || pos > len - 8 { return found }
+    let here = pos - base
+    if here > 65_535 { rebase(mut base, mut table); here = pos - base }
     let word = std.bytes.load_u32_le(data, pos)
     let h3 = HASH3 + (hash3_of(word) & (HASH3_SIZE - 1))
     let h4 = HASH4 + (hash4_of(word, HASH4_BITS) & (HASH4_SIZE - 1))
-    let near3 = pos - table[h3].to_u64()
+    let near3 = here - table[h3].to_u64()
     let newest = table[h4]
-    table[h3] = pos.to_u32()
-    table[h4] = pos.to_u32()
-    table[pos & (WINDOW - 1)] = newest
+    table[h3] = here.to_u16()
+    table[h4] = here.to_u16()
+    table[here & (WINDOW - 1)] = newest
 
     // One compare per step keeps a distance both inside the window and inside the data.
-    let far = if pos < WINDOW { pos } else { WINDOW }
+    let far = if pos < WINDOW { pos + 1 } else { WINDOW }
     if best < 3 && near3 < far {
         if ((std.bytes.load_u32_le(data, pos - near3) ^ word) & 0xff_ffff) == 0 {
             found = Match { length: 3, distance: near3 }
@@ -63,7 +66,7 @@ priv fn chain_search(data: [u8], pos: u64, mut table: [u32], best: u64, limits: 
     if tail < pos || tail > len - 4 { return found }
     let want = std.bytes.load_u32_le(data, tail)
     let depth = limits.depth
-    let dist = pos - newest.to_u64()
+    let dist = here - newest.to_u64()
     while dist < far && depth > 0 {
         if std.bytes.load_u32_le(data, tail - dist) == want && std.bytes.load_u32_le(data, pos - dist) == word {
             let n = match_length(data, pos, pos - dist, 4, limits.max)
@@ -75,27 +78,40 @@ priv fn chain_search(data: [u8], pos: u64, mut table: [u32], best: u64, limits: 
                 want = std.bytes.load_u32_le(data, tail)
             }
         }
-        dist = pos - table[(pos - dist) & (WINDOW - 1)].to_u64()
+        dist = here - table[(here - dist) & (WINDOW - 1)].to_u64()
         depth -= 1
     }
     found
 }
 
+/// Move `base` up by 32 KiB. Positions that fall below it become 0.
+@inline(never)
+@overflow(wrap)
+priv fn rebase(mut base: u64, mut table: [u16; 131_072]) {
+    base += WINDOW
+    for i in 0..CHAIN_TABLE {
+        let p = table[i]
+        table[i] = if p > 32_768 { p - 32_768 } else { 0 }
+    }
+}
+
 /// Enter the positions in `from..to` without searching.
 @inline(always)
 @overflow(wrap)
-priv fn chain_insert(data: [u8], from: u64, to: u64, mut table: [u32]) {
+priv fn chain_insert(data: [u8], from: u64, to: u64, mut base: u64, mut table: [u16; 131_072]) {
     let len = data.len()
-    if table.len() < CHAIN_TABLE || len < 8 { return }
+    if len < 8 { return }
     let stop = std.num.min(to, len - 7)
     let pos = from
     while pos < stop && pos <= len - 8 {
+        let here = pos - base
+        if here > 65_535 { rebase(mut base, mut table); here = pos - base }
         let word = std.bytes.load_u32_le(data, pos)
         let h3 = HASH3 + (hash3_of(word) & (HASH3_SIZE - 1))
         let h4 = HASH4 + (hash4_of(word, HASH4_BITS) & (HASH4_SIZE - 1))
-        table[pos & (WINDOW - 1)] = table[h4]
-        table[h3] = pos.to_u32()
-        table[h4] = pos.to_u32()
+        table[here & (WINDOW - 1)] = table[h4]
+        table[h3] = here.to_u16()
+        table[h4] = here.to_u16()
         pos += 1
     }
 }
@@ -206,12 +222,13 @@ priv fn gain(now: Match, later: Match) -> i64 {
 priv fn compress_greedy(mut e: Encoder, data: [u8], start: u64, last: bool, mut b: bgzip.bits.Writer, mut out: [u8]) {
     let end = data.len()
     let depth = e.params.depth
-    let table = e.table.view_of_mut()
+    // The oldest position in reach sits just above 0.
+    let base = start - std.num.min(start, WINDOW) - 32_768
     let min_len = sample_min_match(data, start, depth)
     let pos = start
     {
         let from = start - std.num.min(start, WINDOW)
-        chain_insert(data, from, start, mut table)
+        chain_insert(data, from, start, mut base, mut e.table[0])
     }
     while pos < end {
         let begin = pos
@@ -222,7 +239,7 @@ priv fn compress_greedy(mut e: Encoder, data: [u8], start: u64, last: bool, mut 
         while pos < stop && n < MAX_SEQS {
             let max = std.num.min(MAX_MATCH, end - pos)
             let m = chain_search(
-                data, pos, mut table, min_len - 1,
+                data, pos, mut base, mut e.table[0], min_len - 1,
                 Limits { depth, nice: std.num.min(e.params.nice, max), max },
             )
             if m.length >= min_len && (m.length > 3 || m.distance <= 4_096) {
@@ -230,7 +247,7 @@ priv fn compress_greedy(mut e: Encoder, data: [u8], start: u64, last: bool, mut 
                 n += 1
                 run = 0
                 split.match_of(m.length)
-                chain_insert(data, pos + 1, pos + m.length, mut table)
+                chain_insert(data, pos + 1, pos + m.length, mut base, mut e.table[0])
                 pos += m.length
             } else {
                 split.literal(data[pos])
@@ -254,12 +271,13 @@ priv fn compress_lazy(
     let end = data.len()
     let depth = e.params.depth
     let nice = e.params.nice
-    let table = e.table.view_of_mut()
+    // The oldest position in reach sits just above 0.
+    let base = start - std.num.min(start, WINDOW) - 32_768
     let min_len = sample_min_match(data, start, depth)
     let pos = start
     {
         let from = start - std.num.min(start, WINDOW)
-        chain_insert(data, from, start, mut table)
+        chain_insert(data, from, start, mut base, mut e.table[0])
     }
     while pos < end {
         let begin = pos
@@ -270,7 +288,7 @@ priv fn compress_lazy(
         while pos < stop && n < MAX_SEQS {
             let max = std.num.min(MAX_MATCH, end - pos)
             let m = chain_search(
-                data, pos, mut table, min_len - 1,
+                data, pos, mut base, mut e.table[0], min_len - 1,
                 Limits { depth, nice: std.num.min(nice, max), max },
             )
             if m.length < min_len || (m.length == 3 && m.distance > 8_192) {
@@ -285,7 +303,7 @@ priv fn compress_lazy(
             while m.length < nice && m.length < end - pos {
                 max = std.num.min(MAX_MATCH, end - pos - 1)
                 let later = chain_search(
-                    data, pos + 1, mut table, m.length - 1,
+                    data, pos + 1, mut base, mut e.table[0], m.length - 1,
                     Limits { depth: depth >> 1, nice: std.num.min(nice, max), max },
                 )
                 searched = 2
@@ -300,7 +318,7 @@ priv fn compress_lazy(
                 if !twice || m.length >= end - pos - 1 { break }
                 max = std.num.min(MAX_MATCH, end - pos - 2)
                 later = chain_search(
-                    data, pos + 2, mut table, m.length - 1,
+                    data, pos + 2, mut base, mut e.table[0], m.length - 1,
                     Limits { depth: depth >> 2, nice: std.num.min(nice, max), max },
                 )
                 searched = 3
@@ -319,7 +337,7 @@ priv fn compress_lazy(
             n += 1
             run = 0
             split.match_of(m.length)
-            chain_insert(data, pos + searched, pos + m.length, mut table)
+            chain_insert(data, pos + searched, pos + m.length, mut base, mut e.table[0])
             pos += m.length
             if split.should_end(pos - begin, end - pos) { break }
         }
@@ -335,14 +353,14 @@ priv fn compress_lazy(
 @overflow(wrap)
 priv fn compress_fast(mut e: Encoder, data: [u8], start: u64, last: bool, mut b: bgzip.bits.Writer, mut out: [u8]) {
     let end = data.len()
-    let table = e.table.view_of_mut()
-    fast_insert(data, start - std.num.min(start, WINDOW), start, mut table)
+    let base = start - std.num.min(start, WINDOW) - 32_768
+    for at in start - std.num.min(start, WINDOW)..start { fast_insert(data, at, base, mut e.table[0]) }
     let pos = start
     while pos < end {
         let begin = pos
         let stop = block_end(pos, end, FAST_MAX_BLOCK)
         let seqs = e.block.seqs.view_of_mut()
-        let (at, n, run) = fast_block(data, pos, stop, e.params.nice, mut table, mut seqs)
+        let (at, n, run) = fast_block(data, pos, stop, e.params.nice, mut base, mut e.table[0], mut seqs)
         pos = at
         e.block.count = n
         e.block.tail = run
@@ -350,18 +368,20 @@ priv fn compress_fast(mut e: Encoder, data: [u8], start: u64, last: bool, mut b:
     }
 }
 
+/// Hash the 5 bytes at the bottom of `word`. In fast parsing a 4-byte match seldom beats the
+/// literals it replaces, and testing fewer candidates saves time.
 @inline(always)
 @overflow(wrap)
-priv fn fast_insert(data: [u8], from: u64, to: u64, mut table: [u32]) {
-    let len = data.len()
-    if table.len() < FAST_TABLE || len < 8 { return }
-    let pos = from
-    while pos < to && pos <= len - 8 {
-        let h = (hash4_of(std.bytes.load_u32_le(data, pos), FAST_BITS) & (FAST_SIZE - 1)) * 2
-        table[h + 1] = table[h]
-        table[h] = pos.to_u32()
-        pos += 1
-    }
+priv fn hash5_of(word: u64) -> u64 { ((word << 24) * 0x9E37_79B1_85EB_CA87) >> (64 - FAST_BITS) }
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_insert(data: [u8], pos: u64, base: u64, mut table: [u16; 131_072]) {
+    let here = pos - base
+    if data.len() < 8 || pos > data.len() - 8 || here > 65_535 { return }
+    let h = (hash5_of(std.bytes.load_u64_le(data, pos)) & (FAST_SIZE - 1)) * 2
+    table[h + 1] = table[h]
+    table[h] = here.to_u16()
 }
 
 /// Parse from `start` to `stop`, or a match past it. Returns where parsing stopped, how many
@@ -369,33 +389,42 @@ priv fn fast_insert(data: [u8], from: u64, to: u64, mut table: [u32]) {
 @inline(never)
 @overflow(wrap)
 priv fn fast_block(
-    data: [u8], start: u64, stop: u64, nice: u64, mut table: [u32], mut seqs: [u64],
+    data: [u8], start: u64, stop: u64, nice: u64, mut base_io: u64, mut table: [u16; 131_072], mut seqs: [u64],
 ) -> (u64, u64, u64) {
     let len = data.len()
     let pos = start
+    let base = base_io
     let run_from = start
     let n: u64 = 0
-    if table.len() < FAST_TABLE || len < 16 || seqs.len() < MAX_SEQS { return (stop, 0, stop - start) }
+    if len < 16 { return (stop, 0, stop - start) }
+    if seqs.len() < MAX_SEQS { return (stop, 0, stop - start) }
     let safe = len - 16
     while pos < stop && pos <= safe && n < MAX_SEQS {
-        let word = std.bytes.load_u32_le(data, pos)
-        let h = (hash4_of(word, FAST_BITS) & (FAST_SIZE - 1)) * 2
+        let here = pos - base
+        if here > 65_535 { rebase(mut base, mut table); here = pos - base }
+        let word = std.bytes.load_u64_le(data, pos)
+        let h = (hash5_of(word) & (FAST_SIZE - 1)) * 2
         let newest = table[h]
-        let near = pos - newest.to_u64()
-        let older = pos - table[h + 1].to_u64()
+        let near = here - newest.to_u64()
+        let older = here - table[h + 1].to_u64()
         table[h + 1] = newest
-        table[h] = pos.to_u32()
-        let reach = if pos < WINDOW { pos } else { WINDOW }
+        table[h] = here.to_u16()
+        let far = if pos < WINDOW { pos + 1 } else { WINDOW }
         let length: u64 = 0
         let distance: u64 = 0
-        let max = std.num.min(MAX_MATCH, len - pos)
-        if near < reach && std.bytes.load_u32_le(data, pos - near) == word {
-            length = match_length(data, pos, pos - near, 4, max)
-            distance = near
+        if near < far {
+            let diff = std.bytes.load_u64_le(data, pos - near) ^ word
+            if (diff << 32) == 0 {
+                length = if diff != 0 { diff.trailing_zeros() >> 3 } else { match_length(data, pos, pos - near, 8, std.num.min(MAX_MATCH, len - pos)) }
+                distance = near
+            }
         }
-        if length < nice && older < reach && std.bytes.load_u32_le(data, pos - older) == word {
-            let other = match_length(data, pos, pos - older, 4, max)
-            if other > length { length = other; distance = older }
+        if length < nice && older < far {
+            let diff = std.bytes.load_u64_le(data, pos - older) ^ word
+            if (diff << 32) == 0 {
+                let other = if diff != 0 { diff.trailing_zeros() >> 3 } else { match_length(data, pos, pos - older, 8, std.num.min(MAX_MATCH, len - pos)) }
+                if other > length { length = other; distance = older }
+            }
         }
         if length == 0 {
             pos += 1 + ((pos - run_from) >> 7)
@@ -403,10 +432,14 @@ priv fn fast_block(
         }
         seqs[n] = pack_seq(pos - run_from, length, distance)
         n += 1
-        fast_insert(data, pos + 1, pos + length, mut table)
+        fast_insert(data, pos + 1, base, mut table)
+        fast_insert(data, pos + 2, base, mut table)
         pos += length
+        fast_insert(data, pos - 2, base, mut table)
+        fast_insert(data, pos - 1, base, mut table)
         run_from = pos
     }
+    base_io = base
     // A stride may have carried `pos` past the end of the block, or parsing stopped early.
     if run_from >= stop { return (run_from, n, 0) }
     (stop, n, stop - run_from)

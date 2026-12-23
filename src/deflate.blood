@@ -128,7 +128,7 @@ priv fn make_len_slots() -> [u8; 512] {
 pub struct Encoder {
     priv params: Params
     /// Positions of earlier bytes, by hash. See `chain_search` and `fast_block`.
-    priv table: Vec<u32>
+    priv table: Vec<[u16; 131_072]>
     priv block: Block
 }
 
@@ -153,14 +153,9 @@ priv struct Codes {
 
 pub fn Encoder.new(level: u64) -> Encoder {
     let params = Params.for_level(level)
-    let size: u64 = match params.strategy {
-        .Stored => 0,
-        .Fast => FAST_TABLE,
-        _ => CHAIN_TABLE,
-    }
     Encoder {
         params,
-        table: std.Vec.filled<u32>(size, 0),
+        table: std.Vec.filled<[u16; 131_072]>(1, [0; 131_072]),
         block: Block {
             seqs: std.Vec.filled<u64>(MAX_SEQS + SEQ_ROOM, 0),
             count: 0,
@@ -185,7 +180,8 @@ pub fn Encoder.compress(mut e: Encoder, data: [u8], start: u64, end: u64, last: 
     } else {
         // Forget the last job's positions. The links need no clearing: only live heads reach them.
         let heads: u64 = if e.params.strategy is .Fast { 0 } else { HASH4 }
-        std.slice.fill(mut e.table.slice_mut(heads, e.table.len()), 0)
+        let stop: u64 = if e.params.strategy is .Fast { FAST_TABLE } else { CHAIN_TABLE }
+        std.slice.fill(mut e.table[0][heads..stop], 0)
         match e.params.strategy {
             .Fast => compress_fast(mut e, window, start, last, mut b, mut out)
             .Greedy => compress_greedy(mut e, window, start, last, mut b, mut out)

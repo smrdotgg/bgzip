@@ -2,6 +2,7 @@ namespace bgzip
 
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error } {
     let args = std.os.args()
+    if args.len() > 1 && args[1] == "bench" { bgzip.bench.run(args)?; return }
     let input = std.sys.Fs.read(args[0])?
     if args.len() > 1 {
         let level = std.num.parse_u64(args[1]) ?? 6
