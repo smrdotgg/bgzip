@@ -309,7 +309,11 @@ priv fn zstd_frame(
         let from = pos
         let data = input.buf.view_of()[0..input.len]
         let status = try { d.run(data, mut input.at, mut out, mut pos, wrapped, from + ZSTD_OUT)? } catch {
-            e => fail .Zstd { error: e }
+            e => {
+                // Whatever comes before the damage may still be of use.
+                output.write(out[from..pos])?
+                fail .Zstd { error: e }
+            }
         }
         output.write(out[from..pos])?
         match status {
