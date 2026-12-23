@@ -1,6 +1,136 @@
 # bgzip
 
-gzip and Zstandard, compression and decompression, written from scratch in
-[Blood](https://blood-lang.org). No C, no unsafe blocks.
+gzip and Zstandard, both compression and decompression, written from scratch in
+[Blood](https://blood-lang.org). It has no C code and no unsafe blocks: every array access is
+bounds-checked, unless the compiler proves that it can't fail.
 
-Work in progress.
+[Install](#install) · [Use](#use) · [Benchmarks](#benchmarks) · [How it works](#how-it-works)
+
+It reads and writes the standard formats, so `gzip`, `pigz`, `zstd` and `bgzip` can open each
+other's files.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | sh
+```
+
+| Platform | Needs |
+|---|---|
+| Linux x86-64 | glibc 2.25 (Ubuntu 18.04, Debian 10, RHEL 8 or newer) and a CPU with AVX2 |
+| Linux ARM64 | glibc 2.25 |
+| macOS on Apple silicon | macOS 15 or newer |
+
+The script checks the download against its SHA-256 sum and puts one file in `~/.local/bin`. To
+choose another place or version:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | BGZIP_DIR=/usr/local/bin BGZIP_VERSION=v0.1.0 sh
+```
+
+You can also take an archive from the [releases page](https://github.com/smrdotgg/bgzip/releases).
+
+htslib, a genomics library, has a different program that is also called `bgzip`. If you use it,
+install this one into a directory of its own.
+
+## Use
+
+The options are those of `gzip` and `pigz`, plus `-z` for Zstandard.
+
+```sh
+bgzip notes.txt             # notes.txt.gz replaces notes.txt
+bgzip -z -9 -k notes.txt    # notes.txt.zst, and keep notes.txt
+bgzip -d notes.txt.gz       # uncompress; the format is detected
+tar c src | bgzip -z > src.tar.zst
+bgzip -b big.tar            # time compression and decompression in memory
+```
+
+gzip has levels 0 to 9 and Zstandard 1 to 12. Compression uses every CPU, or as many threads as
+`-p` says, and the output is the same for any number of threads. `bgzip --help` lists the rest.
+
+## Benchmarks
+
+Speeds are in MB/s of uncompressed data, on the 212 MB
+[Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia), on GitHub's runners with
+4 CPUs: an AMD EPYC 9V74 (x86) and a Neoverse N2 (ARM).
+
+**Compressing**
+
+| | Size | x86, 1 thread | x86, 4 CPUs | ARM, 1 thread | ARM, 4 CPUs |
+|---|---:|---:|---:|---:|---:|
+| GNU gzip -6 | 68.2 MB | 29 | | 35 | |
+| pigz -6 | 68.2 MB | 31 | 99 | 37 | 144 |
+| **bgzip -6** | 67.5 MB | 73 | 205 | 84 | 326 |
+| zstd -3 | 66.5 MB | 239 | 470 | 163 | 601 |
+| **bgzip -z -3** | 66.6 MB | 211 | 484 | 153 | 515 |
+
+**Uncompressing**
+
+| | x86 | ARM |
+|---|---:|---:|
+| GNU gzip | 193 | 209 |
+| pigz | 361 | 430 |
+| **bgzip**, gzip file | 628 | 705 |
+| zstd | 1031 | 966 |
+| **bgzip**, zstd file | 705 | 708 |
+
+The best C libraries are still faster. This is bgzip's speed as a share of libdeflate's and libzstd's,
+in memory on one thread, with its output size next to theirs. It comes from other runners of the
+same kinds:
+
+| | Size | Compress, x86 | ARM | Uncompress, x86 | ARM |
+|---|---:|---:|---:|---:|---:|
+| gzip -1 | +0.72% | 82% | 91% | 76% | 84% |
+| gzip -6 | −0.02% | 63% | 73% | 74% | 81% |
+| gzip -9 | −0.01% | 53% | 63% | 74% | 81% |
+| zstd -1 | +0.19% | 85% | 79% | 85% | 94% |
+| zstd -3 | +0.71% | 80% | 82% | 85% | 93% |
+| zstd -6 | +0.43% | 61% | 69% | 78% | 92% |
+| zstd -9 | +0.37% | 55% | 57% | 79% | 88% |
+| zstd -12 | +0.36% | 54% | 63% | 77% | 88% |
+
+[All results](bench/results.md) has the other levels, the versions and the method. To repeat them,
+run the [Bench workflow](.github/workflows/bench.yml) in a fork, or time a file of your own with
+`bgzip -b`.
+
+## How it works
+
+- **Inflate** decodes from tables whose entries hold all that a symbol needs, and takes several
+  symbols from each 64-bit load.
+- **Deflate** cuts the input into 1 MiB jobs like pigz. Each job sees the 32 KiB before it and
+  ends on a byte boundary, so the jobs' outputs can be joined. The hash chains, lazy matching and
+  block splitting follow libdeflate's design.
+- **Zstandard decompression** handles everything in the format except dictionaries. Large windows
+  go through a ring buffer.
+- **Zstandard compression** has three match finders: one hash table for levels 1 and 2, two for 3
+  and 4, and a SIMD search of hash rows with lazy matching from 5 up. The parameters follow
+  the reference encoder's levels.
+- **CRC-32 and xxHash64** come from Blood's standard library. Everything read is checked.
+
+`src/stream/` runs these on files and pipes with a fixed amount of memory.
+
+## Tests
+
+`blood test --release` runs the unit tests. `tests/interop.sh` then exchanges files with the
+system's `gzip`, `pigz` and `zstd` in both directions and compares SHA-256 sums. It also tries
+damaged and cut-off files. [CI](https://github.com/smrdotgg/bgzip/actions/workflows/ci.yml) runs both on Linux
+x86-64, Linux ARM64 and macOS.
+
+## Build it yourself
+
+You need [Blood](https://blood-lang.org) 0.0.19.
+
+```sh
+git clone https://github.com/smrdotgg/bgzip && cd bgzip
+blood build -o build/bgzip
+```
+
+On x86-64 the program needs AVX2 by default. For an older CPU, build with `BLOOD_CPU=generic`.
+
+## Thanks
+
+To the authors of [libdeflate](https://github.com/ebiggers/libdeflate) and
+[Zstandard](https://github.com/facebook/zstd), whose designs this follows in many places. The
+code here is new.
+
+[MIT license](LICENSE)

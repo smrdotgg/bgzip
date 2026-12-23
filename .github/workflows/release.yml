@@ -67,4 +67,6 @@ jobs:
         run: |
           (cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
           sed -n "/^## ${GITHUB_REF_NAME#v}\$/,/^## /{/^## /!p;}" CHANGELOG.md > notes.md
+          printf '\n```sh\ncurl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | BGZIP_VERSION=%s sh\n```\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> notes.md
           gh release create "$GITHUB_REF_NAME" --title "bgzip ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
