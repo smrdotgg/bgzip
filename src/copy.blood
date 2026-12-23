@@ -1,5 +1,25 @@
-/// Copying LZ77 matches inside an output buffer, a vector at a time.
+/// LZ77 matches: copying them inside an output buffer, and measuring them in input.
 namespace bgzip.copy
+
+/// The end of the match between `at` and `distance` bytes before it: the first position whose byte
+/// differs, or `stop`.
+@inline(always)
+@overflow(wrap)
+pub fn match_end(data: [u8], from: u64, distance: u64, stop_in: u64) -> u64 {
+    let len = data.len()
+    let stop = if stop_in > len { len } else { stop_in }
+    let at = from
+    if stop >= 8 {
+        let last = stop - 8
+        while at <= last {
+            let diff = std.bytes.load_u64_le(data, at) ^ std.bytes.load_u64_le(data, at - distance)
+            if diff != 0 { return at + (diff.trailing_zeros() >> 3) }
+            at += 8
+        }
+    }
+    while at < stop && data[at] == data[at - distance] { at += 1 }
+    at
+}
 
 /// Writable bytes `matched` needs after the end of the match.
 pub const SLACK: u64 = 32
