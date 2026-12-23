@@ -81,8 +81,8 @@ def readme(commands, libraries):
 {table(["", "x86", "ARM"], unpack)}
 
 The best C libraries are still faster. This is bgzip's speed as a share of libdeflate's and libzstd's,
-in memory on one thread, with its output size next to theirs. It comes from other runners of the
-same kinds:
+in memory on one thread, with its output size next to theirs. These ran on
+other runners, some with other CPUs:
 
 {table(["", "Size", "Compress, x86", "ARM", "Uncompress, x86", "ARM"], ratios)}
 """
@@ -104,8 +104,8 @@ same level. When uncompressing, all but GNU gzip use extra threads for reading o
 """
     second = """## Libraries
 
-Compression and decompression in memory on one thread, against libdeflate 1.27 (`d`, raw DEFLATE)
-and libzstd 1.5.7 (`z`). Brackets show bgzip relative to C.
+Compression and decompression in memory on one thread, against libdeflate 1.27 (`d`, gzip)
+and libzstd 1.5.7 (`z`), checksums included. Brackets show bgzip relative to C.
 """
     return "\n".join([first] + [commands[a]["text"] + "\n" for a in ARCHES] + [second]
                      + [text + "\n" for a in ARCHES for text, _ in libraries[a]])

@@ -54,42 +54,42 @@ one more to write unless `-p 1` is given. `bgzip --help` lists the rest.
 <!-- benchmarks: written by bench/report.py -->
 Speeds are in MB/s of uncompressed data, on the 212 MB
 [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia), on GitHub's runners with
-4 CPUs: AMD EPYC 9V74 80-Core Processor (x86) and Neoverse-N2 (ARM).
+4 CPUs: AMD EPYC 7763 64-Core Processor (x86) and Neoverse-V3 (ARM).
 
 **Compressing**
 
 |  | Size | x86, 1 thread | x86, 4 CPUs | ARM, 1 thread | ARM, 4 CPUs |
 |---|---:|---:|---:|---:|---:|
-| GNU gzip -6 | 68.2 MB | 29 |  | 35 |  |
-| pigz -6 | 68.2 MB | 31 | 99 | 37 | 144 |
-| **bgzip -6** | 67.5 MB | 73 | 205 | 84 | 326 |
-| zstd -3 | 66.5 MB | 239 | 470 | 163 | 601 |
-| **bgzip -z -3** | 66.6 MB | 211 | 484 | 153 | 515 |
+| GNU gzip -6 | 68.2 MB | 26 |  | 35 |  |
+| pigz -6 | 68.2 MB | 27 | 86 | 37 | 145 |
+| **bgzip -6** | 67.5 MB | 75 | 167 | 106 | 414 |
+| zstd -3 | 66.5 MB | 187 | 349 | 323 | 1048 |
+| **bgzip -z -3** | 66.6 MB | 161 | 362 | 297 | 1000 |
 
 **Uncompressing**
 
 |  | x86 | ARM |
 |---|---:|---:|
-| GNU gzip | 193 | 209 |
-| pigz | 361 | 430 |
-| **bgzip**, gzip file | 628 | 705 |
-| zstd | 1031 | 966 |
-| **bgzip**, zstd file | 705 | 708 |
+| GNU gzip | 167 | 209 |
+| pigz | 324 | 427 |
+| **bgzip**, gzip file | 664 | 939 |
+| zstd | 881 | 1107 |
+| **bgzip**, zstd file | 766 | 1097 |
 
 The best C libraries are still faster. This is bgzip's speed as a share of libdeflate's and libzstd's,
-in memory on one thread, with its output size next to theirs. It comes from other runners of the
-same kinds:
+in memory on one thread, with its output size next to theirs. These ran on
+other runners, some with other CPUs:
 
 |  | Size | Compress, x86 | ARM | Uncompress, x86 | ARM |
 |---|---:|---:|---:|---:|---:|
-| gzip -1 | +0.72% | 82% | 91% | 76% | 84% |
-| gzip -6 | −0.02% | 63% | 73% | 74% | 81% |
-| gzip -9 | −0.01% | 53% | 63% | 74% | 81% |
-| zstd -1 | +0.19% | 85% | 79% | 85% | 94% |
-| zstd -3 | +0.71% | 80% | 82% | 85% | 93% |
-| zstd -6 | +0.43% | 61% | 69% | 78% | 92% |
-| zstd -9 | +0.37% | 55% | 57% | 79% | 88% |
-| zstd -12 | +0.36% | 54% | 63% | 77% | 88% |
+| gzip -1 | +0.72% | 84% | 93% | 81% | 86% |
+| gzip -6 | −0.02% | 73% | 78% | 79% | 84% |
+| gzip -9 | −0.01% | 82% | 84% | 79% | 83% |
+| zstd -1 | +0.19% | 77% | 79% | 86% | 97% |
+| zstd -3 | +0.71% | 77% | 87% | 87% | 99% |
+| zstd -6 | +0.43% | 70% | 84% | 90% | 104% |
+| zstd -9 | +0.37% | 62% | 70% | 92% | 103% |
+| zstd -12 | +0.36% | 61% | 73% | 91% | 101% |
 <!-- end of benchmarks -->
 
 [All results](bench/results.md) has the other levels, the versions and the method. To repeat them,
