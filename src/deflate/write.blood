@@ -116,26 +116,36 @@ priv fn write_block(
 ) {
     let seqs = k.seqs.view_of()[0..k.count]
     count_symbols(data, begin, seqs, k.tail, mut k.codes.lit_freq, mut k.codes.dist_freq)
-    if bgzip.huffman.build_lengths(k.codes.lit_freq, MAX_LIT_BITS, mut k.codes.lit_lens) == 1 {
-        complete_lone_code(mut k.codes.lit_lens)
+    if begin_block(mut k.codes, data, begin, end, final, mut b, mut out) {
+        write_body(data, begin, seqs, k.tail, k.codes, mut b, mut out)
     }
-    if bgzip.huffman.build_lengths(k.codes.dist_freq, MAX_DIST_BITS, mut k.codes.dist_lens) <= 1 {
-        if k.count == 0 { k.codes.dist_lens[0] = 1 }
-        complete_lone_code(mut k.codes.dist_lens)
+}
+
+/// Choose the codes for the symbols counted in `k` and write what goes before them. If storing
+/// `data[begin..end]` takes less room, do that instead and return false.
+@overflow(wrap)
+priv fn begin_block(
+    mut k: Codes, data: [u8], begin: u64, end: u64, final: bool, mut b: bgzip.bits.Writer, mut out: [u8],
+) -> bool {
+    if bgzip.huffman.build_lengths(k.lit_freq, MAX_LIT_BITS, mut k.lit_lens) == 1 { complete_lone_code(mut k.lit_lens) }
+    let distances = bgzip.huffman.build_lengths(k.dist_freq, MAX_DIST_BITS, mut k.dist_lens)
+    if distances <= 1 {
+        if distances == 0 { k.dist_lens[0] = 1 }
+        complete_lone_code(mut k.dist_lens)
     }
-    let plan = plan_lengths(k.codes.lit_lens, k.codes.dist_lens)
-    let dynamic = plan.bits + body_bits(k.codes.lit_freq, k.codes.dist_freq, k.codes.lit_lens, k.codes.dist_lens)
-    let fixed = body_bits(k.codes.lit_freq, k.codes.dist_freq, FIXED_LIT_LENS, FIXED_DIST_LENS)
+    let plan = plan_lengths(k.lit_lens, k.dist_lens)
+    let dynamic = plan.bits + body_bits(k.lit_freq, k.dist_freq, k.lit_lens, k.dist_lens)
+    let fixed = body_bits(k.lit_freq, k.dist_freq, FIXED_LIT_LENS, FIXED_DIST_LENS)
     let stored = (end - begin) * 8 + ((end - begin) / 65_535 + 1) * 40
     let bfinal: u64 = if final { 1 } else { 0 }
 
     if stored <= dynamic && stored <= fixed {
         write_stored(data, begin, end, final, mut b, mut out)
-        return
+        return false
     }
     if fixed <= dynamic {
-        k.codes.lit_lens = FIXED_LIT_LENS
-        k.codes.dist_lens = FIXED_DIST_LENS
+        k.lit_lens = FIXED_LIT_LENS
+        k.dist_lens = FIXED_DIST_LENS
         b.put(bfinal | (1 << 1), 3)
     } else {
         b.put(bfinal | (2 << 1), 3)
@@ -155,9 +165,18 @@ priv fn write_block(
         }
     }
     b.flush(mut out)
-    bgzip.huffman.reversed_codes(k.codes.lit_lens, mut k.codes.lit_codes)
-    bgzip.huffman.reversed_codes(k.codes.dist_lens, mut k.codes.dist_codes)
-    write_body(data, begin, seqs, k.tail, k.codes, mut b, mut out)
+    bgzip.huffman.reversed_codes(k.lit_lens, mut k.lit_codes)
+    bgzip.huffman.reversed_codes(k.dist_lens, mut k.dist_codes)
+    true
+}
+
+/// The bits for a match of `n` bytes: the length's code and extra bits, and how many in bits 24-31.
+@overflow(wrap)
+priv fn length_bits(codes: Codes, n: u64) -> u32 {
+    let slot = LEN_SLOT[n].to_u64()
+    let sym = (257 + slot) % 288
+    let nbits = codes.lit_lens[sym].to_u32()
+    codes.lit_codes[sym].to_u32() | ((n - LEN_BASE[slot].to_u64()).to_u32() << nbits) | ((nbits + LEN_EXTRA[slot].to_u32()) << 24)
 }
 
 priv const FIXED_LIT_LENS: [u8; 288] = fixed_lit_lens()
@@ -177,14 +196,7 @@ priv fn write_body(data: [u8], begin: u64, seqs: [u64], tail: u64, codes: Codes,
     let lit = [0u32; 256]
     for i in 0..256u64 { lit[i] = codes.lit_codes[i].to_u32() | (codes.lit_lens[i].to_u32() << 24) }
     let len = [0u32; 512]
-    for n in 3..259u64 {
-        let slot = LEN_SLOT[n].to_u64()
-        let sym = 257 + slot
-        let nbits = codes.lit_lens[sym].to_u32()
-        len[n] = codes.lit_codes[sym].to_u32()
-            | ((n - LEN_BASE[slot].to_u64()).to_u32() << nbits)
-            | ((nbits + LEN_EXTRA[slot].to_u32()) << 24)
-    }
+    for n in 3..259u64 { len[n] = length_bits(codes, n) }
     let dist = [0u32; 32]
     for i in 0..30u64 { dist[i] = codes.dist_codes[i].to_u32() | (codes.dist_lens[i].to_u32() << 24) }
 

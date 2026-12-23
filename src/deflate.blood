@@ -19,7 +19,7 @@ priv const MAX_PRE_BITS: u64 = 7
 priv const END_OF_BLOCK: u64 = 256
 
 @derive(Copy, Eq)
-priv enum Strategy { Stored, Fast, Greedy, Lazy, Lazy2 }
+priv enum Strategy { Stored, Quick, Fast, Greedy, Lazy, Lazy2 }
 
 @derive(Copy)
 pub struct Params {
@@ -34,8 +34,8 @@ pub struct Params {
 pub fn Params.for_level(level: u64) -> Params {
     match level {
         0 => Params { strategy: .Stored, depth: 0, nice: 0 },
-        1 => Params { strategy: .Fast, depth: 2, nice: 32 },
-        2 => Params { strategy: .Greedy, depth: 6, nice: 10 },
+        1 => Params { strategy: .Quick, depth: 1, nice: 0 },
+        2 => Params { strategy: .Fast, depth: 2, nice: 32 },
         3 => Params { strategy: .Greedy, depth: 12, nice: 14 },
         4 => Params { strategy: .Greedy, depth: 16, nice: 30 },
         5 => Params { strategy: .Lazy, depth: 16, nice: 30 },
@@ -131,6 +131,8 @@ pub struct Encoder {
     /// The chains; see `chain_search`. Never cleared, as nothing leads to a stale entry.
     priv links: Vec<[u64; 32_768]>
     priv block: Block
+    /// What `quick_block` makes instead, if that's the strategy.
+    priv tokens: Vec<Tokens>
 }
 
 /// What the parser gathered for the block being built: `count` sequences, then `tail` literals.
@@ -156,6 +158,7 @@ pub fn Encoder.new(level: u64) -> Encoder {
     let params = Params.for_level(level)
     Encoder {
         params,
+        tokens: if params.strategy is .Quick { [Tokens { list: [0; 66_048], count: 0, first: [0; 512], second: [0; 512] }] } else { [] },
         table: std.Vec.filled<[u16; 98_304]>(1, [0; 98_304]),
         links: std.Vec.filled<[u64; 32_768]>(1, [0; 32_768]),
         block: Block {
@@ -181,9 +184,10 @@ pub fn Encoder.compress(mut e: Encoder, data: [u8], start: u64, end: u64, last: 
         write_stored(window, start, end, last, mut b, mut out)
     } else {
         // Forget the last job's positions.
-        let heads = if e.params.strategy is .Fast { FAST_TABLE } else { HEADS }
+        let heads = match e.params.strategy { .Quick => FAST_SIZE, .Fast => FAST_TABLE, _ => HEADS }
         std.slice.fill(mut e.table[0][0..heads], 0)
         match e.params.strategy {
+            .Quick => compress_quick(mut e.table[0], mut e.tokens[0], mut e.block.codes, window, start, last, mut b, mut out)
             .Fast => compress_fast(mut e, window, start, last, mut b, mut out)
             .Greedy => compress_chains(mut e, window, start, last, 0, mut b, mut out)
             .Lazy => compress_chains(mut e, window, start, last, 1, mut b, mut out)
