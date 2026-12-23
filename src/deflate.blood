@@ -184,9 +184,9 @@ pub fn Encoder.compress(mut e: Encoder, data: [u8], start: u64, end: u64, last: 
         std.slice.fill(mut e.table[0][heads..stop], 0)
         match e.params.strategy {
             .Fast => compress_fast(mut e, window, start, last, mut b, mut out)
-            .Greedy => compress_greedy(mut e, window, start, last, mut b, mut out)
-            .Lazy => compress_lazy(mut e, window, start, last, false, mut b, mut out)
-            _ => compress_lazy(mut e, window, start, last, true, mut b, mut out)
+            .Greedy => compress_chains(mut e, window, start, last, 0, mut b, mut out)
+            .Lazy => compress_chains(mut e, window, start, last, 1, mut b, mut out)
+            _ => compress_chains(mut e, window, start, last, 2, mut b, mut out)
         }
     }
     if last {
