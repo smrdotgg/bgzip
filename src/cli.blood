@@ -1,40 +1,16 @@
-/// The command line: options as gzip and pigz spell them, plus `--zstd`.
+/// The command line of gzip, and of bgzip under its own name: gzip's options and a few more.
 namespace bgzip.cli
 
-pub const VERSION: str = "0.2.0"
-
-pub const HELP: str = "Usage: bgzip [OPTION]... [FILE]...
-Compress or uncompress FILEs in place, as gzip (default) or Zstandard.
-
-  -z, --zstd          compress to Zstandard (.zst) instead of gzip (.gz)
-  -1 ... -12          compression level; gzip stops at 9 and has 0 for storing
-      --fast, --best  the lowest and highest level
-  -d, --decompress    uncompress; the format is detected
-  -c, --stdout        write to standard output, keep the files
-  -k, --keep          keep the files
-  -f, --force         overwrite files, and follow links
-  -p, --threads N     use up to N threads (default: one per CPU)
-  -t, --test          check compressed files
-  -l, --list          list sizes of compressed files
-  -r, --recursive     work on the files in directories
-  -S, --suffix SUF    use suffix SUF on compressed files
-  -n, --no-name       leave the original name and time out, or ignore them
-  -N, --name          keep the original name and time, or restore them
-      --memory LOG    allow Zstandard windows up to 2^LOG bytes (default 27)
-  -q, --quiet         no warnings
-  -v, --verbose       report every file
-  -b, --bench         time compression and decompression of FILEs in memory
-  -h, --help          show this help
-  -V, --version       show the version
-
-With no FILE, or when FILE is -, read standard input.
-The output is the same for any number of threads.
-"
+pub const VERSION: str = "0.3.0"
 
 @derive(Copy, Eq)
-pub enum Mode { Compress, Decompress, Test, List, Bench, Help, Version }
+pub enum Mode { Compress, Decompress, Test, List, Bench, Help, Version, License }
 
 pub struct Args {
+    /// What messages start with.
+    pub program: str
+    /// Run as `gzip` or one of its other names: no options, formats or levels gzip doesn't have.
+    pub strict: bool
     pub mode: Mode
     pub format: bgzip.stream.Format
     pub level: Option<u64>
@@ -44,80 +20,88 @@ pub struct Args {
     pub recursive: bool
     pub quiet: bool
     pub verbose: bool
+    /// Whether to flush files to the disk.
+    pub sync: bool
+    /// Whether to keep changes in the output close to those in the input.
+    pub rsyncable: bool
     pub threads: Option<u64>
     pub suffix: Option<Vec<u8>>
-    /// `-N` or `-n`; `.None` when neither was given.
+    /// Whether to store or restore names and times (`-N` or `-n`), or `.None` for what's usual.
     pub name: Option<bool>
+    pub time: Option<bool>
     pub window_log: u64
+    /// What to say before starting.
+    pub warnings: Vec<str>
     /// Paths in order. An empty one stands for standard input.
     pub files: Vec<Vec<u8>>
 }
 
 /// What's wrong with the command line.
-pub struct Usage { pub message: str }
+pub struct Usage {
+    pub message: str
+    /// Whether `--help` would tell more.
+    pub hint: bool = true
+}
 
-/// Read the arguments after the program's name.
-pub fn parse(words: Vec<std.bytes.Bytes>) -> Args fails { Usage } {
+/// A long option and the letter it stands for. Those with a capital letter not in `SHORT` have no
+/// short form.
+priv struct Long { name: str, letter: u8, value: bool = false, extra: bool = false }
+
+/// In the order gzip lists them when an abbreviation is ambiguous.
+priv const LONGS: [Long; 30] = [
+    Long { name: "ascii", letter: 'a' },
+    Long { name: "to-stdout", letter: 'c' },
+    Long { name: "stdout", letter: 'c' },
+    Long { name: "decompress", letter: 'd' },
+    Long { name: "uncompress", letter: 'd' },
+    Long { name: "force", letter: 'f' },
+    Long { name: "help", letter: 'h' },
+    Long { name: "keep", letter: 'k' },
+    Long { name: "list", letter: 'l' },
+    Long { name: "license", letter: 'L' },
+    Long { name: "no-name", letter: 'n' },
+    Long { name: "name", letter: 'N' },
+    Long { name: "quiet", letter: 'q' },
+    Long { name: "silent", letter: 'q' },
+    Long { name: "synchronous", letter: 'Y' },
+    Long { name: "recursive", letter: 'r' },
+    Long { name: "suffix", letter: 'S', value: true },
+    Long { name: "test", letter: 't' },
+    Long { name: "verbose", letter: 'v' },
+    Long { name: "version", letter: 'V' },
+    Long { name: "fast", letter: '1' },
+    Long { name: "best", letter: '9' },
+    Long { name: "lzw", letter: 'Z' },
+    Long { name: "bits", letter: 'b', value: true },
+    Long { name: "rsyncable", letter: 'R' },
+    Long { name: "zstd", letter: 'z', extra: true },
+    Long { name: "threads", letter: 'p', value: true, extra: true },
+    Long { name: "processes", letter: 'p', value: true, extra: true },
+    Long { name: "memory", letter: 'W', value: true, extra: true },
+    Long { name: "bench", letter: 'B', extra: true },
+]
+
+/// The letters gzip takes, and those only bgzip does.
+priv const SHORT: str = "abcdfhklLmMnNqrStvVZ123456789"
+priv const EXTRA: str = "zp0B"
+/// The letters allowed in the variable GZIP.
+priv const IN_VARIABLE: str = "nNqvR123456789"
+
+/// Read the arguments after the program's name. `variable` is the value of GZIP.
+pub fn parse(program: str, strict: bool, words: Vec<Vec<u8>>, variable: Option<Vec<u8>>) -> Args fails { Usage } {
     let a = Args {
-        mode: .Compress, format: .Gzip, level: .None, to_stdout: false, keep: false, force: false,
-        recursive: false, quiet: false, verbose: false, threads: .None, suffix: .None, name: .None,
-        window_log: bgzip.zstd.DEFAULT_WINDOW_LOG, files: [],
+        program: program.clone(), strict, mode: .Compress, format: .Gzip, level: .None, to_stdout: false, keep: false,
+        force: false, recursive: false, quiet: false, verbose: false, sync: false, rsyncable: false, threads: .None, suffix: .None,
+        name: .None, time: .None, window_log: bgzip.zstd.DEFAULT_WINDOW_LOG, warnings: [], files: [],
     }
-    let i: u64 = 0
-    let only_files = false
-    while i < words.len() {
-        let word = words[i].view_of()
-        i += 1
-        if only_files || word.len() < 2 || word[0] != '-' {
-            if !only_files && word.len() == 1 && word[0] == '-' { a.files.push([]) } else { a.files.push(word.to_vec()) }
-            continue
-        }
-        if word[1] == '-' {
-            if word.len() == 2 { only_files = true; continue }
-            let eq = word.find_byte(0, word.len(), '=')
-            let name = text(word[2..eq])
-            let given: Option<Vec<u8>> = if eq < word.len() { .Some(word[eq + 1..word.len()].to_vec()) } else { .None }
-            let flag = long_flag(name)
-            if flag is .None { fail Usage { message: "unrecognized option '--$name'" } }
-            let letter = flag ?? ' '
-            if takes_value(letter) {
-                if given is .None {
-                    if i == words.len() { fail Usage { message: "option '--$name' needs a value" } }
-                    given = .Some(words[i].view_of().to_vec())
-                    i += 1
-                }
-            } else if given is .Some(_) {
-                fail Usage { message: "option '--$name' takes no value" }
-            }
-            apply(mut a, letter, given ?? [])?
-            continue
-        }
-        let at: u64 = 1
-        while at < word.len() {
-            let c = word[at]
-            at += 1
-            if c >= '0' && c <= '9' {
-                let n = (c - '0').to_u64()
-                while at < word.len() && word[at] >= '0' && word[at] <= '9' && n < 1_000 {
-                    n = n * 10 + (word[at] - '0').to_u64()
-                    at += 1
-                }
-                a.level = .Some(n)
-            } else if takes_value(c) {
-                // The value is the rest of this word, or the next word.
-                let value = word[at..word.len()].to_vec()
-                if at == word.len() {
-                    if i == words.len() { fail Usage { message: "option '-${letter_text(c)}' needs a value" } }
-                    value = words[i].view_of().to_vec()
-                    i += 1
-                }
-                at = word.len()
-                apply(mut a, c, value)?
-            } else {
-                apply(mut a, c, [])?
-            }
+    if variable is .Some(v) {
+        let given = split(v)
+        if given.len() > 0 {
+            a.read(given, true)?
+            if !a.quiet { a.warnings.push("warning: GZIP environment variable is deprecated; use an alias or script") }
         }
     }
+    a.read(words, false)?
     let highest: u64 = if a.format is .Zstd { bgzip.zstd.MAX_LEVEL } else { 9 }
     if a.level is .Some(n) {
         // `--best`, whatever the format turned out to be.
@@ -127,40 +111,109 @@ pub fn parse(words: Vec<std.bytes.Bytes>) -> Args fails { Usage } {
     a
 }
 
+/// `--best`, until the format is known.
 priv const BEST: u64 = 1_000_000
 
-priv fn text(bytes: [u8]) -> str { std.path.OsPath.from_bytes(bytes).to_str_lossy() }
+/// The words of an environment variable.
+priv fn split(value: [u8]) -> Vec<Vec<u8>> {
+    let words: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    for c in value {
+        if c == ' ' || c == '\t' {
+            if word.len() > 0 { words.push(word); word = [] }
+        } else {
+            word.push(c)
+        }
+    }
+    if word.len() > 0 { words.push(word) }
+    words
+}
 
-priv fn letter_text(c: u8) -> str { text([c]) }
-
-priv fn takes_value(letter: u8) -> bool { letter == 'p' || letter == 'S' || letter == 'M' }
-
-/// The one-letter form of a long option. Capital `M`, `F` and `B` have no short spelling.
-priv fn long_flag(name: str) -> Option<u8> {
-    match name {
-        "zstd" => .Some('z'),
-        "fast" => .Some('F'),
-        "best" => .Some('B'),
-        "decompress" | "uncompress" => .Some('d'),
-        "stdout" | "to-stdout" => .Some('c'),
-        "keep" => .Some('k'),
-        "force" => .Some('f'),
-        "threads" | "processes" => .Some('p'),
-        "test" => .Some('t'),
-        "list" => .Some('l'),
-        "recursive" => .Some('r'),
-        "suffix" => .Some('S'),
-        "no-name" => .Some('n'),
-        "name" => .Some('N'),
-        "memory" => .Some('M'),
-        "quiet" | "silent" => .Some('q'),
-        "verbose" => .Some('v'),
-        "bench" => .Some('b'),
-        "help" => .Some('h'),
-        "version" => .Some('V'),
-        _ => .None,
+priv fn Args.read(mut a: Args, words: Vec<Vec<u8>>, variable: bool) fails { Usage } {
+    let i: u64 = 0
+    let only_files = false
+    while i < words.len() {
+        let word = words[i].view_of()
+        i += 1
+        if only_files || word.len() < 2 || word[0] != '-' {
+            if variable { fail Usage { message: "${text(word)}: non-option in GZIP environment variable" } }
+            if !only_files && word.len() == 1 && word[0] == '-' { a.files.push([]) } else { a.files.push(word.to_vec()) }
+            continue
+        }
+        if word[1] == '-' {
+            if word.len() == 2 { only_files = true; continue }
+            let eq = word.find_byte(0, word.len(), '=')
+            let long = find_long(text(word[2..eq]), a.strict)?
+            let value: Option<Vec<u8>> = if eq < word.len() { .Some(word[eq + 1..word.len()].to_vec()) } else { .None }
+            if variable && !has(IN_VARIABLE, long.letter) {
+                fail Usage { message: "${text(word)}: option not valid in GZIP environment variable" }
+            }
+            if long.value && value is .None {
+                if i == words.len() { fail Usage { message: "option '--${long.name}' requires an argument" } }
+                value = .Some(words[i].clone())
+                i += 1
+            } else if !long.value && value is .Some(_) {
+                fail Usage { message: "option '--${long.name}' doesn't allow an argument" }
+            }
+            a.apply(long.letter, value ?? [])?
+            continue
+        }
+        let at: u64 = 1
+        while at < word.len() {
+            let c = word[at]
+            at += 1
+            let known = has(SHORT, c) || (!a.strict && has(EXTRA, c))
+            if !known { fail Usage { message: "invalid option -- '${text([c])}'" } }
+            if variable && !has(IN_VARIABLE, c) {
+                fail Usage { message: "-${text([c])}: option not valid in GZIP environment variable" }
+            }
+            if !a.strict && c >= '0' && c <= '9' {
+                // Levels may have two digits here; to gzip, `-12` is `-1 -2`.
+                let n = (c - '0').to_u64()
+                while at < word.len() && word[at] >= '0' && word[at] <= '9' && n < 1_000 {
+                    n = n * 10 + (word[at] - '0').to_u64()
+                    at += 1
+                }
+                a.level = .Some(n)
+            } else if c == 'S' || c == 'p' || (c == 'b' && a.strict) {
+                // The value is the rest of this word, or the next word.
+                let value = word[at..word.len()].to_vec()
+                if at == word.len() {
+                    if i == words.len() { fail Usage { message: "option requires an argument -- '${text([c])}'" } }
+                    value = words[i].clone()
+                    i += 1
+                }
+                at = word.len()
+                a.apply(c, value)?
+            } else {
+                a.apply(if c == 'b' { 'B' } else { c }, [])?
+            }
+        }
     }
 }
+
+/// The long option called `name`, which may be cut short as long as it's clear.
+priv fn find_long(name: str, strict: bool) -> Long fails { Usage } {
+    let found: Vec<Long> = []
+    for l in LONGS {
+        if l.extra && strict { continue }
+        if l.name == name { return l.clone() }
+        if l.name.starts_with(name) { found.push(l.clone()) }
+    }
+    if found.len() == 0 { fail Usage { message: "unrecognized option '--$name'" } }
+    for l in found {
+        if l.letter != found[0].letter {
+            let all = ""
+            for f in found { all = "$all '--${f.name}'" }
+            fail Usage { message: "option '--$name' is ambiguous; possibilities:$all" }
+        }
+    }
+    found[0].clone()
+}
+
+priv fn has(letters: str, c: u8) -> bool { std.bytes.of_str(letters).contains(c) }
+
+pub fn text(bytes: [u8]) -> str { std.path.OsPath.from_bytes(bytes).to_str_lossy() }
 
 priv fn number(value: [u8], what: str, least: u64, most: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text(value)) ?? std.u64.MAX
@@ -168,31 +221,80 @@ priv fn number(value: [u8], what: str, least: u64, most: u64) -> u64 fails { Usa
     n
 }
 
-priv fn apply(mut a: Args, letter: u8, value: Vec<u8>) fails { Usage } {
+priv fn Args.apply(mut a: Args, letter: u8, value: Vec<u8>) fails { Usage } {
+    if letter >= '1' && letter <= '9' {
+        a.level = .Some(if letter == '9' && !a.strict { BEST } else { (letter - '0').to_u64() })
+        return
+    }
     match letter {
-        'z' => { a.format = .Zstd }
-        'F' => { a.level = .Some(1) }
-        'B' => { a.level = .Some(BEST) }
-        'd' => { a.mode = .Decompress }
+        'a' => { if !a.quiet { a.warnings.push("option --ascii ignored on this system") } }
+        // Bits per code of the old compress format; it has no meaning for this one.
+        'b' => {}
         'c' => { a.to_stdout = true }
-        'k' => { a.keep = true }
+        'd' => { if a.mode is .Compress { a.mode = .Decompress } }
         'f' => { a.force = true }
-        'p' => { a.threads = .Some(number(value, "the number of threads", 1, 1_024)?) }
-        't' => { a.mode = .Test }
+        'h' => { a.mode = .Help }
+        'k' => { a.keep = true }
         'l' => { a.mode = .List }
+        'L' => { a.mode = .License }
+        'm' => { a.time = .Some(false) }
+        'M' => { a.time = .Some(true) }
+        'n' => { a.name = .Some(false); a.time = .Some(false) }
+        'N' => { a.name = .Some(true); a.time = .Some(true) }
+        'q' => { a.quiet = true; a.verbose = false }
         'r' => { a.recursive = true }
+        'R' => { a.rsyncable = true }
         'S' => {
-            if value.len() == 0 || value.contains('/') { fail Usage { message: "a suffix can't be empty or contain '/'" } }
+            if value.len() == 0 || value.len() > 30 || value.contains('/') { fail Usage { message: "invalid suffix '${text(value)}'", hint: false } }
             a.suffix = .Some(value.clone())
         }
-        'n' => { a.name = .Some(false) }
-        'N' => { a.name = .Some(true) }
-        'M' => { a.window_log = number(value, "the window limit", 10, 31)? }
-        'q' => { a.quiet = true; a.verbose = false }
+        't' => { a.mode = .Test }
         'v' => { a.verbose = true; a.quiet = false }
-        'b' => { a.mode = .Bench }
-        'h' => { a.mode = .Help }
         'V' => { a.mode = .Version }
-        _ => { fail Usage { message: "invalid option -- '${letter_text(letter)}'" } }
+        'Y' => { a.sync = true }
+        'Z' => { fail Usage { message: "-Z not supported in this version" } }
+        'z' => { a.format = .Zstd }
+        'p' => { a.threads = .Some(number(value, "the number of threads", 1, 1_024)?) }
+        'W' => { a.window_log = number(value, "the window limit", 10, 31)? }
+        'B' => { a.mode = .Bench }
+        _ => { fail Usage { message: "invalid option -- '${text([letter])}'" } }
     }
+}
+
+pub fn help(a: Args) -> str {
+    let p = a.program.clone()
+    let text = "Usage: $p [OPTION]... [FILE]...
+Compress or uncompress FILEs in place${if a.strict { "" } else { ", as gzip (default) or Zstandard" }}.
+
+"
+    if !a.strict {
+        text = "$text  -z, --zstd         compress to Zstandard (.zst) instead of gzip (.gz)
+  -p, --threads=N    use up to N threads (default: one per CPU)
+      --memory=LOG   allow Zstandard windows up to 2^LOG bytes (default 27)
+  -b, --bench        time compression and decompression of FILEs in memory
+"
+    }
+    "$text  -c, --stdout       write to standard output, keep the files
+  -d, --decompress   uncompress
+  -f, --force        overwrite files, take links; with -cd, copy other data as it is
+  -h, --help         show this help
+  -k, --keep         keep the files
+  -l, --list         list compressed files
+  -L, --license      show the license
+  -n, --no-name      leave the name and time out, or ignore them
+  -N, --name         keep the name and time, or restore them
+  -q, --quiet        no warnings
+  -r, --recursive    work on the files in directories
+  -S, --suffix=SUF   use the suffix SUF on compressed files
+      --rsyncable    keep the output alike when the input changes a little
+      --synchronous  make sure files are on the disk before going on
+  -t, --test         check compressed files
+  -v, --verbose      report every file
+  -V, --version      show the version
+  ${if a.strict { "-1, --fast         compress faster
+  -9, --best         compress better" } else { "-1 ... -9          compress faster or better; Zstandard has levels up to ${bgzip.zstd.MAX_LEVEL}
+      --fast, --best the lowest and highest level" }}
+
+With no FILE, or when FILE is -, use standard input.
+"
 }

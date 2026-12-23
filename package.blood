@@ -1,9 +1,9 @@
-/// `bgzip`: gzip and Zstandard in pure Blood. `std.os.Libc` is only used for system calls.
+/// `bgzip`: gzip and Zstandard in pure Blood. `std.os.Libc` and `fchown` are system calls.
 Package {
     name: "bgzip"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     entry: "bgzip.main"
     // C libraries before glibc 2.34 keep threads and `dlsym` in files of their own.
-    ffi: Ffi { linux: Link { libs: ["pthread", "dl"] } }
+    ffi: Ffi { symbols: ["fchown"], linux: Link { libs: ["pthread", "dl"] } }
 }

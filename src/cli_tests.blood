@@ -1,13 +1,9 @@
 namespace bgzip.cli
 
 priv fn args(words: Vec<str>) -> Args fails { Usage } {
-    let raw: Vec<std.bytes.Bytes> = []
-    for w in words {
-        let b = std.bytes.Bytes.new()
-        b.push_str(w)
-        raw.push(b)
-    }
-    parse(raw)?
+    let raw: Vec<Vec<u8>> = []
+    for w in words { raw.push(std.bytes.of_str(w)) }
+    parse("bgzip", false, raw, .None)?
 }
 
 priv fn refused(words: Vec<str>) -> bool { try { let _ = args(words)?; false } catch { _ => true } }

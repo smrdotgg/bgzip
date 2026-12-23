@@ -3,7 +3,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | sh
 #
 # BGZIP_DIR      where to put it (default: ~/.local/bin)
-# BGZIP_VERSION  a release such as v0.2.0 (default: the latest)
+# BGZIP_VERSION  a release such as v0.3.0 (default: the latest)
+# BGZIP_LINKS    yes: link gzip, gunzip, zcat, zstd, unzstd, zstdcat and zstdmt to it, in the same place
 set -eu
 
 repo=https://github.com/smrdotgg/bgzip
@@ -37,9 +38,21 @@ mkdir -p "$dir"
 mv "$tmp/bgzip" "$dir/bgzip"
 echo "Installed $("$dir/bgzip" --version) to $dir/bgzip"
 
+if [ "${BGZIP_LINKS:-no}" = yes ]; then
+    for link in gzip gunzip zcat zstd unzstd zstdcat zstdmt; do
+        if [ -L "$dir/$link" ] && [ "$(readlink "$dir/$link")" = bgzip ]; then continue; fi
+        if [ -e "$dir/$link" ] || [ -L "$dir/$link" ]; then echo "Left $dir/$link as it is"; continue; fi
+        ln -s bgzip "$dir/$link"
+        echo "Linked $dir/$link"
+    done
+fi
+
 found=$(command -v bgzip || true)
 case "$found" in
     "$dir/bgzip") ;;
     "") echo "Add it to your PATH:  export PATH=\"$dir:\$PATH\"" ;;
     *) echo "Note: 'bgzip' still runs $found, which comes first in your PATH." ;;
 esac
+if [ "${BGZIP_LINKS:-no}" = yes ] && [ "$(command -v gzip || true)" != "$dir/gzip" ]; then
+    echo "Note: 'gzip' still runs $(command -v gzip || echo nothing). Put $dir first in your PATH to change that."
+fi

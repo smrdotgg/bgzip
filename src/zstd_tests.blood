@@ -11,7 +11,7 @@ priv fn pack(data: [u8], level: u64, job: u64) -> Vec<u8> {
     loop {
         let end = std.num.min<u64>(at + job, data.len())
         let room = std.Vec.zeroed_u8(bound(end - at))
-        let n = e.compress(data, at, end, end == data.len(), mut room)
+        let n = e.compress(data, at, end, end == data.len(), mut room, .None, [])
         out.append_copy(room[0..n].to_vec())
         at = end
         if at == data.len() { break }
@@ -26,7 +26,7 @@ priv fn pack(data: [u8], level: u64, job: u64) -> Vec<u8> {
 priv fn unpack(input: [u8], most: u64) -> Vec<u8> fails { Error } {
     let .Frame(h) = parse_frame(input)? else { fail .Truncated }
     let d = Decoder.new()
-    d.start(h)
+    d.start(h, true)
     let out = std.Vec.zeroed_u8(most + OUT_ROOM)
     let at = h.len
     let pos: u64 = 0
@@ -62,7 +62,7 @@ test "matches after long strides" {
 priv fn unpack_ring(input: [u8]) -> Vec<u8> fails { Error } {
     let .Frame(h) = parse_frame(input)? else { fail .Truncated }
     let d = Decoder.new()
-    d.start(h)
+    d.start(h, true)
     let ring = std.Vec.zeroed_u8(ring_size(h.window))
     let out: Vec<u8> = []
     let at = h.len
@@ -95,7 +95,7 @@ test "a ring the size of the window is enough" {
         let e = Encoder.new(p)
         let out = std.Vec.zeroed_u8(bound(data.len()) + 32)
         let n = write_frame_header(mut out, 17, .None, false)
-        n += e.compress(data, 0, data.len(), true, mut out[n..out.len()])
+        n += e.compress(data, 0, data.len(), true, mut out[n..out.len()], .None, [])
         assert unpack_ring(out[0..n])? == data
     }
 }

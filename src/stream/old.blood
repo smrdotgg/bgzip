@@ -1,0 +1,168 @@
+/// What gzip reads besides its own format: `.Z` files, made by the older compress command, and
+/// the first file in a zip archive.
+namespace bgzip.stream
+
+priv const LZW_MAGIC: u8 = 0x9d
+priv const LZW_OUT: u64 = 262_144
+/// Codes at or over this stand for strings.
+priv const STRINGS: u64 = 256
+/// Starts the table over, in files that say so.
+priv const CLEAR: u64 = 256
+
+/// Codes of 9 bits and up, low bit first, in groups of eight of the same width.
+priv struct Codes { bits: u64, count: u64, width: u64, used: u64 }
+
+/// The next code, or `.None` when less than a whole one is left.
+priv fn Codes.next(mut c: Codes, mut input: Input) -> Option<u64> needs { std.os.Libc } fails { Fault } {
+    while c.count < c.width {
+        input.need(1)?
+        if input.at == input.len { return .None }
+        c.bits |= input.buf[input.at].to_u64() << c.count
+        c.count += 8
+        input.at += 1
+    }
+    let code = c.bits & ((1u64 << c.width) - 1)
+    c.bits >>= c.width
+    c.count -= c.width
+    c.used += 1
+    .Some(code)
+}
+
+/// Skip what's left of the group, then go on with codes of `width` bits.
+priv fn Codes.start(mut c: Codes, width: u64, mut input: Input) needs { std.os.Libc } fails { Fault } {
+    while (c.used & 7) != 0 { if c.next(mut input)? is .None { break } }
+    c.width = width
+}
+
+/// Uncompress a `.Z` file: every code is a byte, or an earlier code's string and one more byte.
+priv fn lzw(mut input: Input, mut output: Output) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    input.need(3)?
+    if input.len - input.at < 3 { fail .Truncated }
+    let flags = input.buf[input.at + 2]
+    input.at += 3
+    let most = (flags & 31).to_u64()
+    let clears = (flags & 0x80) != 0
+    if most < 9 || most > 16 { fail .Lzw }
+    let before: Vec<u16> = std.Vec.filled<u16>(65_536, 0)
+    let last = std.Vec.zeroed_u8(65_536)
+    let string = std.Vec.zeroed_u8(65_537)
+    let out = std.Vec.zeroed_u8(LZW_OUT)
+    let pos: u64 = 0
+    let codes = Codes { bits: 0, count: 0, width: 9, used: 0 }
+    let limit: u64 = 511
+    let next: u64 = if clears { 257 } else { 256 }
+    let .Some(old) = codes.next(mut input)? else { return }
+    if old >= STRINGS { fail .Lzw }
+    let first = old.to_u8()
+    out[0] = first
+    pos = 1
+    loop {
+        if next > limit {
+            codes.start(codes.width + 1, mut input)?
+            limit = if codes.width == most { 1u64 << most } else { (1u64 << codes.width) - 1 }
+        }
+        let .Some(given) = codes.next(mut input)? else { break }
+        if clears && given == CLEAR {
+            codes.start(9, mut input)?
+            limit = 511
+            next = 256
+            continue
+        }
+        // The string comes out backwards.
+        let at = string.len()
+        let code = given
+        if code >= next {
+            // The one being added right now: the last string and its own first byte.
+            if code > next { output.write(out.view_of()[0..pos])?; fail .Lzw }
+            at -= 1
+            string[at] = first
+            code = old
+        }
+        while code >= STRINGS && at > 1 {
+            at -= 1
+            string[at] = last[code]
+            code = before[code].to_u64()
+        }
+        first = (code & 255).to_u8()
+        at -= 1
+        string[at] = first
+        let n = string.len() - at
+        if n > out.len() - pos {
+            output.write(out.view_of()[0..pos])?
+            pos = 0
+        }
+        let _ = std.slice.copy_bytes(mut out[pos..pos + n], string[at..string.len()])
+        pos += n
+        if next < (1u64 << most) {
+            before[next] = old.to_u16()
+            last[next] = first
+            next += 1
+        }
+        old = given
+    }
+    output.write(out.view_of()[0..pos])?
+}
+
+priv const ZIP_LOCAL: u32 = 0x0403_4b50
+priv const ZIP_SIZES: u32 = 0x0807_4b50
+priv const ZIP_HEADER: u64 = 30
+
+/// Refuse zip archives that start with something we can't uncompress. Returns the member's header.
+priv fn check_zip(mut input: Input) -> Vec<u8> needs { std.os.Libc } fails { Fault } {
+    input.need(ZIP_HEADER)?
+    if input.len - input.at < ZIP_HEADER { fail .Truncated }
+    let head = input.buf.view_of()[input.at..input.at + ZIP_HEADER].to_vec()
+    let flags = std.bytes.load_u16_le(head, 6)
+    let method = std.bytes.load_u16_le(head, 8)
+    if (flags & 1) != 0 || (method != 8 && (method != 0 || (flags & 8) != 0)) { fail .Zip }
+    head
+}
+
+/// Uncompress the first member of a zip archive.
+priv fn zip_member(
+    mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output, mut end: End,
+) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    let head = check_zip(mut input)?
+    let deflated = std.bytes.load_u16_le(head, 8) == 8
+    let crc = std.bytes.load_u32_le(head, 14)
+    let packed = std.bytes.load_u32_le(head, 18)
+    let size = std.bytes.load_u32_le(head, 22)
+    let sizes_follow = (std.bytes.load_u16_le(head, 6) & 8) != 0
+    skip(mut input, ZIP_HEADER + std.bytes.load_u16_le(head, 26).to_u64() + std.bytes.load_u16_le(head, 28).to_u64())?
+    let got = if deflated { inflate(mut d, mut input, mut output)? } else { stored(mut input, mut output, packed.to_u64())? }
+    if sizes_follow {
+        input.need(16)?
+        // The signature is optional.
+        let at = input.at
+        if input.len - at >= 4 && std.bytes.load_u32_le(input.buf, at) == ZIP_SIZES { at += 4 }
+        if input.len - at < 12 { fail .Truncated }
+        crc = std.bytes.load_u32_le(input.buf, at)
+        size = std.bytes.load_u32_le(input.buf, at + 8)
+        input.at = at + 12
+    }
+    check(got, crc, size)?
+    input.need(4)?
+    end.more = input.len - input.at >= 4 && std.bytes.load_u32_le(input.buf, input.at) == ZIP_LOCAL
+    end.crc = crc
+    end.kind = if deflated { .Zip } else { .Stored }
+}
+
+/// Pass over `size` bytes.
+priv fn skip(mut input: Input, size: u64) needs { std.os.Libc } fails { Fault } {
+    if input.pass(size)? > 0 { fail .Truncated }
+}
+
+priv fn stored(mut input: Input, mut output: Output, size: u64) -> Plain needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    let got = Plain { crc: 0, size: 0 }
+    while got.size < size {
+        input.need(1)?
+        let n = std.num.min<u64>(size - got.size, input.len - input.at)
+        if n == 0 { fail .Truncated }
+        let data = input.buf.view_of()[input.at..input.at + n]
+        got.crc = std.hash.crc32_from(got.crc, data)
+        got.size += n
+        output.write(data)?
+        input.at += n
+    }
+    got
+}

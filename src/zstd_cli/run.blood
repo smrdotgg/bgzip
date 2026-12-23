@@ -1,0 +1,553 @@
+/// What zstd does with its files.
+namespace bgzip.zstd_cli
+
+/// A run over all the files.
+priv struct Run {
+    a: view Args
+    dictionary: Option<view bgzip.zstd.Dictionary>
+    watch: Option<view std.sys.SignalWatcher>
+    /// How many files there are, and how many went well.
+    files: u64
+    done: u64 = 0
+    good: u64 = 0
+    failed: bool = false
+    packed: u64 = 0
+    plain: u64 = 0
+    /// The status to end with right away.
+    fatal: Option<u8> = .None
+    stopped: Option<std.sys.Signal> = .None
+}
+
+/// Why a file wasn't handled. Only errors in writing end the whole run.
+priv struct Problem { text: std.bytes.Bytes, fatal: Option<u8> = .None, loud: i64 = 1 }
+
+/// Say `text` when it's at least this loud.
+priv fn tell(a: Args, loud: i64, text: std.bytes.Bytes) needs { std.sys.Stdio } {
+    if a.loud < loud { return }
+    let line = bgzip.terminal.about(text.view_of(), "\n")
+    bgzip.terminal.say(line)
+}
+
+priv fn note(a: Args, loud: i64, text: str) needs { std.sys.Stdio } { if a.loud >= loud { std.sys.Stdio.eprintln(text) } }
+
+/// `before`, a file name, and `after`.
+priv fn around(before: str, name: [u8], after: str) -> std.bytes.Bytes {
+    let text = bgzip.terminal.about(std.bytes.of_str(before), "")
+    text.push_bytes(name)
+    text.push_str(after)
+    text
+}
+
+priv const STDIN: str = "/*stdin*\\"
+priv const STDOUT: str = "/*stdout*\\"
+
+/// How standard input is called in messages.
+priv fn shown(path: [u8]) -> Vec<u8> { if path.len() == 0 { std.bytes.of_str(STDIN) } else { path.to_vec() } }
+
+/// Do what `a` says and return the exit status.
+pub fn run(mut a: Args) -> u8 needs { bgzip.files.System } {
+    note(a, 3, banner())
+    let given = a.files.len()
+    let bad = false
+    if !a.follow {
+        let kept: Vec<Vec<u8>> = []
+        for f in a.files {
+            if f.len() > 0 && is_link(f) { tell(a, 2, around("Warning : ", f, " is a symbolic link, ignoring ")) } else { kept.push(f.clone()) }
+        }
+        if given > 0 && kept.len() == 0 { return 1 }
+        a.files = kept
+    }
+    for list in a.lists {
+        let text = try { std.sys.Fs.read_os(std.path.OsPath.from_bytes(list))? } catch {
+            _ => { tell(a, 1, around("zstd: error reading ", list, " ")); return 1 }
+        }
+        let from: u64 = 0
+        while from < text.len() {
+            let to = text.view_of().find_byte(from, text.len(), '\n')
+            if to > from {
+                a.files.push(text.view_of()[from..to].to_vec())
+            } else {
+                note(a, 1, "zstd: can't stat  : ${std.os.Errno { code: std.os.ENOENT }.message()} -- ignored ")
+                bad = true
+            }
+            from = to + 1
+        }
+        if from == 0 { tell(a, 1, around("zstd: error reading ", list, " ")); return 1 }
+        given += 1
+    }
+    if a.recursive {
+        let found: Vec<Vec<u8>> = []
+        for f in a.files { gather(a, f, mut found) }
+        a.files = found
+    }
+    if a.mode is .List { return list(a) }
+    if a.files.len() == 0 {
+        if bad { return 1 }
+        if given > 0 {
+            note(a, 1, "please provide correct input file(s) or non-empty directories -- ignored ")
+            return 0
+        }
+        a.files.push([])
+    }
+    let from_stdin = a.files[0].len() == 0
+    if a.files.len() == 1 && from_stdin && a.output is .None { a.to_stdout = true }
+    if from_stdin && !a.force && std.sys.Stdio.is_tty(0) { note(a, 1, "stdin is a console, aborting"); return 1 }
+    if from_stdin && a.output is .None && a.mode is .Compress && !a.asked_stdout && !a.force && std.sys.Stdio.is_tty(1) {
+        note(a, 1, "stdout is a console, aborting")
+        return 1
+    }
+    if a.to_stdout && a.loud == 2 && !(a.mode is .Test) && a.progress != .Some(true) { a.loud = 1 }
+    if a.progress is .None { a.progress = .Some(std.sys.Stdio.is_tty(2)) }
+    let tuned = a.window_log == 0 || (a.window_log >= 10 && a.window_log <= 31)
+    if a.mode is .Compress {
+        if !tuned || a.bad_tuning { return refuse(a) }
+    } else {
+        if a.memory == 0 {
+            if !tuned { return refuse(a) }
+            // A patch may well need as much as the file it's for.
+            a.memory = 1u64 << (if a.patch { 31 } else if a.window_log == 0 { bgzip.zstd.DEFAULT_WINDOW_LOG } else { a.window_log })
+        }
+        if a.memory < 1_024 || a.memory > (1u64 << 31) { return refuse(a) }
+    }
+    if a.level > a.top {
+        note(a, 2, "Warning : compression level higher than max, reduced to ${a.top} ")
+        a.level = a.top
+    }
+    if a.output is .Some(_) && a.files.len() > 1 && !(a.mode is .Test) && !joins(a) { return 1 }
+
+    if a.patch && a.files.len() > 1 { note(a, 1, "error : can't use --patch-from=# on multiple files "); return 1 }
+    if a.patch && from_stdin && a.mode is .Compress && a.stream_size is .None {
+        note(a, 1, "zstd: error 42 : Using --patch-from with stdin requires --stream-size ")
+        return 42
+    }
+    let dictionary: Option<bgzip.zstd.Dictionary> = .None
+    if a.dictionary is .Some(path) {
+        match read_dictionary(path, a.patch) {
+            .Ok(d) => { dictionary = .Some(d) }
+            .Err(p) => { tell(a, 1, p.text); return p.fatal ?? 1 }
+        }
+    }
+    let given_dictionary: Option<view bgzip.zstd.Dictionary> = if dictionary is .Some(d) { .Some(d) } else { .None }
+
+    let to_files = !a.to_stdout && !(a.mode is .Test)
+    let watcher: Option<std.sys.SignalWatcher> = if to_files { bgzip.disk.watch() } else { .None }
+    if move watcher is .Some(w) {
+        let r = Run { a, dictionary: given_dictionary, watch: .Some(w), files: a.files.len(), failed: bad }
+        r.all()
+        let status = r.status()
+        let stopped = r.stopped
+        let _ = try std.sys.Signals.close(move w)
+        if stopped is .Some(s) { bgzip.disk.die_of(s) }
+        return status
+    }
+    let r = Run { a, dictionary: given_dictionary, watch: .None, files: a.files.len(), failed: bad }
+    r.all()
+    r.status()
+}
+
+/// Read a dictionary. A `plain` one is taken as it is, even if it looks like a trained one.
+priv fn read_dictionary(path: [u8], plain: bool) -> Result<bgzip.zstd.Dictionary, Problem> needs { std.sys.Fs, std.os.Libc } {
+    let st = try { std.os.stat_bytes(path)? } catch {
+        e => return .Err(Problem { text: around("zstd: error 31 : Stat failed on dictionary file ", path, ": ${e.message()} "), fatal: .Some(31) })
+    }
+    if bgzip.disk.kind(st) != bgzip.disk.FILE {
+        return .Err(Problem { text: around("zstd: error 32 : Dictionary ", path, " must be a regular file. "), fatal: .Some(32) })
+    }
+    let data = try { std.sys.Fs.read_os(std.path.OsPath.from_bytes(path))? } catch {
+        e => return .Err(Problem { text: around("zstd: error 33 : Couldn't open dictionary ", path, ": ${e.kind.message()} "), fatal: .Some(33) })
+    }
+    try { .Ok(bgzip.zstd.Dictionary.read(data, plain)?) } catch {
+        _ => .Err(Problem { text: around("zstd: error 11 : Dictionary is corrupted ", [], ""), fatal: .Some(11) })
+    }
+}
+
+priv fn refuse(a: Args) -> u8 needs { std.sys.Stdio } { note(a, 1, "zstd: error 11 : Parameter is out of bound "); 11 }
+
+priv fn Run.status(r: Run) -> u8 { r.fatal ?? (if r.failed { 1 } else { 0 }) }
+
+priv fn is_link(path: [u8]) -> bool needs { std.os.Libc } {
+    try { bgzip.disk.kind(std.os.lstat_bytes(path)?) == bgzip.disk.LINK } catch { _ => false }
+}
+
+priv fn is_dir(path: [u8]) -> bool needs { std.os.Libc } {
+    try { bgzip.disk.kind(std.os.stat_bytes(path)?) == bgzip.disk.DIR } catch { _ => false }
+}
+
+/// Add `path`, or the files below it if it's a directory, to `found`.
+priv fn gather(a: Args, path: [u8], mut found: Vec<Vec<u8>>) needs { std.sys.Host, std.os.Libc } {
+    if path.len() == 0 || !is_dir(path) { found.push(path.to_vec()); return }
+    let names = try { bgzip.disk.names(path)? } catch {
+        e => { tell(a, 1, around("Cannot open directory '", path, "': ${e.message()}")); return }
+    }
+    for name in names {
+        let inner = path.to_vec()
+        inner.push('/')
+        inner.append_copy(name.clone())
+        if !a.follow && is_link(inner) { tell(a, 2, around("Warning : ", inner, " is a symbolic link, ignoring")); continue }
+        gather(a, inner, mut found)
+    }
+}
+
+/// Check that joining several files into one is what's wanted.
+priv fn joins(a: Args) -> bool needs { std.sys.Host } {
+    let .Some(target) = a.output else { return true }
+    tell(a, 2, around("zstd: WARNING: all input files will be processed and concatenated into a single output file: ", target, " "))
+    note(a, 2, "The concatenated output CANNOT regenerate original file names nor directory structure. ")
+    if a.remove { note(a, 2, "Since it's a destructive operation, input files will not be removed. ") }
+    if a.force { return true }
+    if a.loud < 2 {
+        note(a, 1, "Concatenating multiple processed inputs into a single output loses file metadata. \nAborting. ")
+        return false
+    }
+    agrees(a, "Proceed? (y/n): ", "Aborting...")
+}
+
+/// Ask a question that `y` answers.
+priv fn agrees(a: Args, question: str, otherwise: str) -> bool needs { std.sys.Stdio } {
+    for f in a.files { if f.len() == 0 { note(a, 0, "stdin is an input - not proceeding."); return false } }
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(question))
+    let first = bgzip.terminal.answer()
+    if first == .Some('y') || first == .Some('Y') { return true }
+    note(a, 0, "$otherwise ")
+    false
+}
+
+/// An open input.
+priv struct Source { fd: i32, st: Option<std.sys.CStat>, path: Vec<u8> }
+
+/// An open output. Without a descriptor nothing is written.
+priv struct Target {
+    fd: Option<i32>
+    path: Vec<u8>
+    /// Whether it's a new file of our own, to be given the input's metadata or removed.
+    made: bool = false
+}
+
+priv fn Run.all(mut r: Run) needs { bgzip.files.System } {
+    let single: Option<Target> = .None
+    if r.a.output is .Some(path) && r.files > 1 && !(r.a.mode is .Test) {
+        try { single = .Some(r.create(path, .None)?) } catch { p => { r.report(p); return } }
+    }
+    for path in r.a.files {
+        try { r.one(path, single)? } catch { p => r.report(p) }
+        r.done += 1
+        if r.fatal is .Some(_) || r.stopped is .Some(_) { break }
+    }
+    if single is .Some(t) { let _ = try r.finish(t, .None, r.good > 0) }
+    if r.a.flat is .Some(_) { warn_of_twins(r.a) }
+    if r.fatal is .Some(_) || r.stopped is .Some(_) || r.files < 2 || r.good == 0 { return }
+    if r.a.mode is .Compress {
+        let share = if r.plain == 0 { " " } else { " ${bgzip.terminal.ratio(r.packed * 100, r.plain, 2)}% " }
+        note(r.a, 2, "${bgzip.terminal.right("${r.good}", 3)} files compressed :$share(${size(r.a, r.plain, 4)} => ${size(r.a, r.packed, 4)})")
+    } else {
+        note(r.a, 2, "${r.good} files decompressed : ${bgzip.terminal.right("${r.plain}", 6)} bytes total ")
+    }
+}
+
+/// Tell about files that end up with the same name in the one directory they go to.
+priv fn warn_of_twins(a: Args) needs { std.sys.Stdio } {
+    let names: Vec<Vec<u8>> = []
+    for f in a.files { names.push(bgzip.disk.base_name(f)) }
+    std.slice.sort_by(mut names, |x, y| std.bytes.cmp(x, y))
+    for i in 1..names.len() {
+        if std.bytes.eq(names[i], names[i - 1]) { tell(a, 2, around("WARNING: Two files have same filename: ", names[i], "")) }
+    }
+}
+
+priv fn Run.report(mut r: Run, p: Problem) needs { std.sys.Host } {
+    r.failed = true
+    r.fatal = p.fatal
+    if p.text.len() > 0 { tell(r.a, p.loud, p.text) }
+}
+
+/// `n` bytes for people, unless they want to know exactly.
+priv fn size(a: Args, n: u64, unit: u64) -> str {
+    if a.loud <= 3 { return bgzip.terminal.size(n, unit) }
+    "${bgzip.terminal.right("$n", 6)}${bgzip.terminal.right(" B", unit)}"
+}
+
+/// Suffixes of files that `-d` takes, and what replaces them. `--exclude-compressed` passes over these.
+priv const SUFFIXES: [(str, str); 9] = [
+    (".zst", ""), (".tzst", ".tar"), (".gz", ""), (".tgz", ".tar"), (".lzma", ""), (".xz", ""), (".txz", ".tar"),
+    (".lz4", ""), (".tlz4", ".tar"),
+]
+
+priv fn ends_with(path: [u8], suffix: str) -> bool {
+    let s = std.bytes.of_str(suffix)
+    path.len() > s.len() && std.bytes.eq(path[path.len() - s.len()..path.len()], s)
+}
+
+/// Where the output for `path` goes when `-o` doesn't say.
+priv fn Run.target_name(r: Run, path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { Problem } {
+    let name: Vec<u8> = []
+    if r.a.mode is .Compress {
+        name = path.to_vec()
+        name.append_copy(std.bytes.of_str(if r.a.format is .Gzip { ".gz" } else { ".zst" }))
+    } else {
+        for (suffix, instead) in SUFFIXES {
+            if ends_with(path, suffix) {
+                name = path[0..path.len() - suffix.len()].to_vec()
+                name.append_copy(std.bytes.of_str(instead))
+            }
+        }
+        if name.len() == 0 {
+            let known = ".zst/.tzst/.gz/.tgz/.lzma/.xz/.txz/.lz4/.tlz4 expected"
+            fail Problem { text: around("zstd: ", path, ": unknown suffix ($known). Can't derive the output file name. Specify it with -o dstFileName. Ignoring.") }
+        }
+    }
+    if r.a.flat is .Some(dir) { return beneath(dir, bgzip.disk.base_name(name)) }
+    if r.a.mirror is .Some(dir) {
+        let kept = name.view_of()
+        while kept.len() > 1 && kept[0] == '.' && kept[1] == '/' { kept = kept[2..kept.len()] }
+        if climbs(kept) {
+            let text = around("zstd: --output-dir-mirror cannot compress '", path, "' into '")
+            text.push_bytes(dir)
+            text.push_str("' ")
+            fail Problem { text, loud: 2 }
+        }
+        let out = beneath(dir, kept)
+        bgzip.disk.make_dirs(out.view_of()[0..out.len() - bgzip.disk.base_name(out).len()], out.len() - kept.len())
+        return out
+    }
+    name
+}
+
+/// Whether `path` has `..` in it, and so could leave the directory it's put in.
+priv fn climbs(path: [u8]) -> bool {
+    for i in 0..path.len() {
+        let starts = i == 0 || path[i - 1] == '/'
+        let ends = i + 2 == path.len() || (i + 2 < path.len() && path[i + 2] == '/')
+        if starts && ends && path[i] == '.' && path[i + 1] == '.' { return true }
+    }
+    false
+}
+
+priv fn beneath(dir: [u8], name: [u8]) -> Vec<u8> {
+    let out = dir.to_vec()
+    if name.len() > 0 && name[0] != '/' && out[out.len() - 1] != '/' { out.push('/') }
+    out.append_copy(name.to_vec())
+    out
+}
+
+/// Handle one file, whose output goes to `single` if there is one.
+priv fn Run.one(mut r: Run, path: [u8], single: Option<Target>) needs { bgzip.files.System } fails { Problem } {
+    let packing = r.a.mode is .Compress
+    let stdout = r.a.to_stdout || (path.len() == 0 && r.a.output is .None)
+    // For uncompressing, a name that says nothing is noticed before a file that isn't there.
+    let name: Option<Vec<u8>> = .None
+    if !(r.a.mode is .Test) && !stdout && r.a.output is .None && !packing { name = .Some(r.target_name(path)?) }
+    let source = r.source(path)?
+    let from_fd = source.fd
+    defer close(from_fd)
+    if packing && r.a.exclude_compressed {
+        for (s, _) in SUFFIXES {
+            if ends_with(path, s) {
+                tell(r.a, 4, around("File is already compressed : ", path, " "))
+                r.good += 1
+                return
+            }
+        }
+    }
+    let target = Target { fd: .None, path: std.bytes.of_str(STDOUT) }
+    if single is .Some(t) {
+        target = t.clone()
+    } else if stdout {
+        if !(r.a.mode is .Test) { target.fd = .Some(1) }
+    } else if !(r.a.mode is .Test) {
+        let wanted = if r.a.output is .Some(o) { o.clone() } else if name is .Some(n) { n.clone() } else { r.target_name(path)? }
+        target = r.create(wanted, .Some(source.clone()))?
+    }
+    let result: Result<(u64, u64), Problem> = try { .Ok(r.transfer(source, target)?) } catch { p => .Err(p) }
+    if single is .None { r.finish(target, source.st, result is .Ok(_))? }
+    match result {
+        .Err(p) => { fail p }
+        .Ok((packed, plain)) => {
+            r.good += 1
+            r.packed += packed
+            r.plain += plain
+            if r.a.remove && target.made && single is .None && path.len() > 0 {
+                try { std.os.unlink_bytes(path)? } catch { e => fail Problem { text: around("zstd: ", path, ": ${e.message()}") } }
+            }
+            if r.files == 1 || r.a.loud > 2 { r.summary(source.path, target.path, packed, plain) }
+        }
+    }
+}
+
+priv fn close(fd: i32) needs { std.os.Libc } { if fd > 2 { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+priv fn Run.summary(r: Run, from: [u8], to: [u8], packed: u64, plain: u64) needs { std.sys.Stdio } {
+    let packing = r.a.mode is .Compress
+    let line = bgzip.terminal.about(from, "")
+    for _ in from.len()..std.num.max<u64>(from.len(), if packing { 21 } else { 20 }) { line.push_str(" ") }
+    if packing && from.len() > 20 { line.push_str(" ") }
+    if packing {
+        line.push_str(if plain == 0 { ": " } else { ":${bgzip.terminal.right(bgzip.terminal.ratio(packed * 100, plain, 2), 6)}%  " })
+        line.push_str(" (${size(r.a, plain, 0)} => ${size(r.a, packed, 0)}, ")
+        line.push_bytes(to)
+        line.push_str(") ")
+    } else {
+        line.push_str(": $plain bytes ")
+    }
+    tell(r.a, 2, line)
+}
+
+priv fn Run.source(r: Run, path: [u8]) -> Source needs { std.os.Libc } fails { Problem } {
+    if path.len() == 0 {
+        return Source { fd: 0, st: .None, path: std.bytes.of_str(STDIN) }
+    }
+    let st = try { std.os.stat_bytes(path)? } catch {
+        e => fail Problem { text: around("zstd: can't stat ", path, " : ${e.message()} -- ignored ") }
+    }
+    let kind = bgzip.disk.kind(st)
+    if kind == bgzip.disk.DIR { fail Problem { text: around("zstd: ", path, " is a directory -- ignored ") } }
+    if kind != bgzip.disk.FILE && kind != bgzip.disk.PIPE && !(kind == bgzip.disk.BLOCKS && r.a.force) {
+        fail Problem { text: around("zstd: ", path, " is not a regular file -- ignored ") }
+    }
+    if r.a.mode is .Compress && r.a.dictionary is .Some(other) && same_file(other, st) {
+        fail Problem { text: around("zstd: cannot use ", path, " as an input file and dictionary ") }
+    }
+    let fd = try { bgzip.disk.open(path, true)? } catch { e => fail Problem { text: around("zstd: ", path, ": ${e.message()} ") } }
+    Source { fd: std.os.into_raw(move fd), st: .Some(st), path: path.to_vec() }
+}
+
+priv fn same_file(path: [u8], st: std.sys.CStat) -> bool needs { std.os.Libc } {
+    let other = try { std.os.stat_bytes(path)? } catch { _ => return false }
+    std.sys.stat_ino(other) == std.sys.stat_ino(st) && std.sys.stat_dev(other) == std.sys.stat_dev(st)
+}
+
+/// Create the file `path`, after asking about one that's in the way.
+priv fn Run.create(r: Run, path: [u8], from: Option<Source>) -> Target needs { std.sys.Host, std.os.Libc } fails { Problem } {
+    let there: Option<std.sys.CStat> = try { .Some(std.os.stat_bytes(path)?) } catch { _ => .None }
+    if there is .Some(st) {
+        if from is .Some(s) && s.st is .Some(f) && std.sys.stat_ino(f) == std.sys.stat_ino(st) && std.sys.stat_dev(f) == std.sys.stat_dev(st) {
+            fail Problem { text: around("zstd: Refusing to open an output file which will overwrite the input file ", [], "") }
+        }
+        if bgzip.disk.kind(st) != bgzip.disk.FILE {
+            // A device or a pipe is written to as it is.
+            let fd = try { std.os.open_bytes(path, std.os.O_WRONLY, 0)? } catch { e => fail Problem { text: around("zstd: ", path, ": ${e.message()}") } }
+            return Target { fd: .Some(std.os.into_raw(move fd)), path: path.to_vec() }
+        }
+        if !r.a.force {
+            if r.a.loud < 2 { fail Problem { text: around("zstd: ", path, " already exists; not overwritten  ") } }
+            bgzip.terminal.say(around("zstd: ", path, " already exists; "))
+            if !agrees(r.a, "overwrite (y/n) ? ", "Not overwritten  \n") { fail Problem { text: std.bytes.Bytes.new() } }
+        }
+        std.os.unlink_bytes_quiet(path)
+    }
+    let copies = from is .Some(s) && s.st is .Some(st) && bgzip.disk.kind(st) == bgzip.disk.FILE
+    let fd = try { bgzip.disk.create(path, copies)? } catch { e => fail Problem { text: around("zstd: ", path, ": ${e.message()}") } }
+    Target { fd: .Some(std.os.into_raw(move fd)), path: path.to_vec(), made: true }
+}
+
+/// Close the output. A file that isn't good is removed.
+priv fn Run.finish(r: Run, t: Target, from: Option<std.sys.CStat>, good: bool) needs { bgzip.files.System } fails { Problem } {
+    let .Some(fd) = t.fd else { return }
+    if fd <= 2 { return }
+    if t.made && good && from is .Some(st) && bgzip.disk.kind(st) == bgzip.disk.FILE {
+        bgzip.disk.copy_metadata(fd, st, std.sys.stat_mtime(st))
+    }
+    let file = std.os.from_raw(fd)
+    let problem: Option<std.os.Errno> = .None
+    try { std.os.close(move file)? } catch { e => { problem = .Some(e) } }
+    if t.made && (!good || problem is .Some(_)) { std.os.unlink_bytes_quiet(t.path) }
+    if good && problem is .Some(e) { fail writing(e) }
+}
+
+priv fn writing(e: std.os.Errno) -> Problem {
+    Problem { text: around("zstd: error 70 : Write error : cannot write block : ${e.message()} ", [], ""), fatal: .Some(70) }
+}
+
+/// Compress or uncompress. Returns the sizes of the compressed and the plain data.
+priv fn Run.transfer(mut r: Run, s: Source, t: Target) -> (u64, u64) needs { bgzip.files.System } fails { Problem } {
+    let output = bgzip.stream.Output.new(t.fd, r.watch, r.meter(s))
+    if r.a.sparse == .Some(true) && r.a.mode is .Decompress { output.make_holes() }
+    defer if output.spoke { bgzip.terminal.say(bgzip.terminal.about([], bgzip.stream.wiped())) }
+    let threads = if r.a.threads == 0 { std.tasks.Tasks.width() } else { r.a.threads }
+    let size: Option<u64> = .None
+    if s.st is .Some(st) && bgzip.disk.kind(st) == bgzip.disk.FILE && std.sys.stat_size(st) > 0 { size = .Some(std.sys.stat_size(st).to_u64()) }
+    if s.st is .None { size = r.a.stream_size }
+    if r.a.mode is .Compress {
+        let input = bgzip.stream.Input.new(s.fd, 0)
+        let window: Option<u64> = if r.a.window_log == 0 { .None } else { .Some(r.a.window_log) }
+        let long: Option<u64> = if r.a.long { window } else { .None }
+        if r.a.patch && r.dictionary is .Some(d) { long = .Some(bgzip.zstd.log_for((size ?? 0) + d.content.len())) }
+        let options = bgzip.stream.Options {
+            format: r.a.format, level: r.level(), threads, size, checksum: r.a.check, rsyncable: r.a.rsyncable,
+            window_log: if long is .None { window } else { .None }, long, content_size: r.a.content_size,
+            exact: s.st is .None, dictionary: r.dictionary, dictionary_id: r.a.dictionary_id,
+        }
+        try { bgzip.stream.compress(mut input, mut output, options)? } catch { e => fail r.fault(e, s) }
+        return (output.total, input.total)
+    }
+    let input = bgzip.stream.Input.for_decompress(s.fd)
+    let how = bgzip.stream.Reading {
+        old: false, padded: false, max_window: r.a.memory, check: r.a.check, dictionary: r.dictionary, threaded: threads > 1 && (size ?? std.u64.MAX) >= bgzip.files.SMALL_FILE,
+    }
+    // Data in other formats is passed on when asked to, or with `-f` to standard output.
+    let passes = r.a.mode is .Decompress && (r.a.pass_through ?? (r.a.force && t.fd == .Some(1)))
+    let fault: Option<bgzip.stream.Fault> = .None
+    let rest = false
+    try { rest = bgzip.stream.decompress(mut input, mut output, how)?.garbage } catch { e => { fault = .Some(e) } }
+    if (fault is .Some(.Unknown) || rest) && passes {
+        try { bgzip.stream.copy(mut input, mut output)? } catch { e => fail r.fault(e, s) }
+    } else if fault is .Some(e) {
+        if e is .Truncated && input.total == 0 { fail Problem { text: around("zstd: ", s.path, ": unexpected end of file ") } }
+        if e is .Unknown && input.ready() < 4 { fail short_header(s) }
+        fail r.fault(e, s)
+    } else if rest {
+        fail if input.ready() < 4 { short_header(s) } else { r.fault(.Unknown, s) }
+    }
+    (input.total, output.total)
+}
+
+priv fn short_header(s: Source) -> Problem { Problem { text: around("zstd: ", s.path, ": unknown header ") } }
+
+/// How to tell about progress with `s`, if anyone wants to know.
+priv fn Run.meter(r: Run, s: Source) -> Option<bgzip.stream.Meter> {
+    if r.a.progress != .Some(true) || r.a.loud < 2 { return .None }
+    let packing = r.a.mode is .Compress
+    let many = if r.files < 2 { "" } else {
+        "${if packing { "Compress" } else { "Decompress" }}: ${bgzip.terminal.right("${r.done + 1}", 2)}/${bgzip.terminal.right("${r.files}", 2)} files. Current: "
+    }
+    let before = std.bytes.of_str(many)
+    if !packing || r.files > 1 { before.append_copy(s.path.clone()); before.push(' ') }
+    .Some(bgzip.stream.Meter { before, packing, of: if s.st is .Some(st) && bgzip.disk.kind(st) == bgzip.disk.FILE { .Some(std.sys.stat_size(st).to_u64()) } else { .None } })
+}
+
+/// Our level for zstd's.
+priv fn Run.level(r: Run) -> u64 {
+    if r.a.level < 1 { return 1 }
+    std.num.min<u64>(r.a.level.to_u64(), if r.a.format is .Gzip { 9 } else { bgzip.zstd.MAX_LEVEL })
+}
+
+/// What to say about `f`, which happened to `s`.
+priv fn Run.fault(mut r: Run, f: bgzip.stream.Fault, s: Source) -> Problem {
+    match f {
+        .Unknown => Problem { text: around("zstd: ", s.path, ": unsupported format ") },
+        .Truncated => Problem { text: around("", s.path, " : Read error (39) : premature end ") },
+        .Read { error } => Problem { text: around("zstd: error 37 : Read error : ${error.message()} ", [], ""), fatal: .Some(37) },
+        .Write { error } => writing(error),
+        .SizeChanged => Problem { text: around("zstd: error 11 : Src size is incorrect ", [], ""), fatal: .Some(11) },
+        .Stopped { signal } => { r.stopped = .Some(signal); Problem { text: std.bytes.Bytes.new() } }
+        .Inflate { error: .Truncated } => Problem { text: around("zstd: ", s.path, ": premature gz end ") },
+        .Gzip { .. } | .Inflate { .. } | .BadTrailer { .. } => Problem { text: around("zstd: ", s.path, ": inflate error -3 ") },
+        .Lzw | .Zip => Problem { text: around("zstd: ", s.path, ": unsupported format ") },
+        .Zstd { error } => {
+            let what = match error {
+                .NotZstd => "Unknown frame descriptor",
+                .Corrupt => "Data corruption detected",
+                .Truncated => { return Problem { text: around("", s.path, " : Read error (39) : premature end ") } }
+                .WindowTooLarge { .. } => "Frame requires too much memory for decoding",
+                .NeedsDictionary => "Dictionary mismatch",
+                .BadChecksum => "Restored data doesn't match checksum",
+            }
+            let text = around("", s.path, " : Decoding error (36) : $what ")
+            if error is .WindowTooLarge { size } {
+                text.push_bytes(around("\n", s.path, " : Window size larger than maximum : $size > ${r.a.memory} ").view_of())
+                let log = 64 - (size - 1).leading_zeros()
+                text.push_bytes(around("\n", s.path, " : Use --long=$log or --memory=${(size + (1 << 20) - 1) >> 20}MB ").view_of())
+            }
+            Problem { text }
+        }
+    }
+}

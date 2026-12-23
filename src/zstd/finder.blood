@@ -4,6 +4,9 @@ namespace bgzip.zstd
 /// Sixteen earlier positions with the same hash.
 priv const LANE: u64 = 16
 
+/// The furthest back a sequence can say. See `pack_seq`.
+priv const MAX_DISTANCE: u64 = (1 << 28) - 8
+
 pub struct Finder {
     priv params: Params
     priv window: u64
@@ -36,7 +39,7 @@ pub fn Finder.new(params: Params) -> Finder {
     let lanes: u64 = if params.strategy is .Row { (1u64 << params.hash_log) / LANE } else { 0 }
     let rows = if lanes == 0 { 0 } else { lanes / row_lanes(params) }
     Finder {
-        params, window: 1u64 << params.window_log, heads: std.Vec.filled<u32>(heads, 0),
+        params, window: std.num.min<u64>(1u64 << params.window_log, MAX_DISTANCE), heads: std.Vec.filled<u32>(heads, 0),
         rows: std.Vec.filled<[u32; 16]>(lanes, [0; 16]), tags: std.Vec.filled<[u8; 16]>(lanes, [0; 16]),
         newest: std.Vec.zeroed_u8(rows), next: 0, close: [0; 64], touched: 0, rep0: 1, rep1: 4,
     }
@@ -89,26 +92,47 @@ priv fn hash_at(data: [u8], at: u64, shift: u64, bits: u64) -> u64 { hash_word(s
 @overflow(wrap)
 priv fn hash_word(word: u64, shift: u64, bits: u64) -> u64 { ((word << (shift & 63)) * 0xCF1B_BCDC_B7A5_6463) >> ((64 - bits) & 63) }
 
-/// Split `data[from..to]` into sequences and literals.
+/// Split `data[from..to]` into sequences and literals. `long` has matches found beforehand, with
+/// places that count from `base`.
 @overflow(wrap)
-pub fn Finder.parse(mut f: Finder, data: [u8], from: u64, to: u64, mut block: Block) {
+pub fn Finder.parse(mut f: Finder, data: [u8], from: u64, to: u64, long: [Long], base: u64, mut block: Block) {
     block.count = 0
     block.lit_count = 0
-    // Recent offsets and hashes need something before the first position.
-    let start = std.num.max<u64>(from, 8)
     let anchor = from
-    if to > start + 16 {
-        anchor = match f.params.strategy {
-            .Fast => parse_fast(mut f, data, from, start, to, mut block),
-            .Double => parse_double(mut f, data, from, start, to, mut block),
-            .Row => parse_lazy(mut f, data, from, start, to, mut block),
+    if long.len() > 0 {
+        // Matches are in order, and one may reach into the next block.
+        let k = std.slice.partition_point(long, |m| base + m.at + m.length <= from)
+        while k < long.len() {
+            let at = std.num.max<u64>(base + long[k].at, from)
+            let end = std.num.min<u64>(base + long[k].at + long[k].length, to)
+            if at >= to { break }
+            if end - at >= LONG_LEAST / 2 {
+                anchor = f.parse_part(data, anchor, at, mut block)
+                emit(mut block, data, anchor, at, end - at, long[k].distance)
+                anchor = end
+            }
+            k += 1
         }
     }
+    anchor = f.parse_part(data, anchor, to, mut block)
     let rest = to - anchor
     let at = block.lit_count
     let lits = block.lits.view_of_mut()
     let _ = std.slice.copy_bytes(mut lits[at..at + rest], data[anchor..to])
     block.lit_count = at + rest
+}
+
+/// Find matches in `data[from..to]` alone. Returns where the literals after the last one start.
+@overflow(wrap)
+priv fn Finder.parse_part(mut f: Finder, data: [u8], from: u64, to: u64, mut block: Block) -> u64 {
+    // Recent offsets and hashes need something before the first position.
+    let start = std.num.max<u64>(from, 8)
+    if to <= start + 16 { return from }
+    match f.params.strategy {
+        .Fast => parse_fast(mut f, data, from, start, to, mut block),
+        .Double => parse_double(mut f, data, from, start, to, mut block),
+        .Row => parse_lazy(mut f, data, from, start, to, mut block),
+    }
 }
 
 /// Add a sequence: the literals `data[anchor..at]`, then a match.

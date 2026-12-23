@@ -1,22 +1,83 @@
 namespace bgzip
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
+    provide { bgzip.files.System } { start() }
 }
 
-priv fn start() -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
-    std.sys.Process.ignore_sigpipe()
-    let args = try { bgzip.cli.parse(std.os.args_bytes())? } catch {
+priv const LICENSE: str = "Copyright (c) 2026 Semere Tereffe
+This is free software under the MIT license: you may use, copy, change and pass it on,
+with this notice. It comes with no warranty of any kind.
+https://github.com/smrdotgg/bgzip
+"
+
+/// The command does what the name it was started with promises.
+priv fn start() -> u8 needs { bgzip.files.System } {
+    let path = if std.os.argv0_bytes() is .Some(p) { bgzip.cli.text(p.view_of()) } else { "bgzip" }
+    let words: Vec<Vec<u8>> = []
+    for w in std.os.args_bytes() { words.push(w.view_of().to_vec()) }
+    match std.path.file_name(path) ?? path {
+        "gzip" => as_gzip("gzip", "", words),
+        "gunzip" | "uncompress" => as_gzip("gzip", "-d", words),
+        "zcat" | "gzcat" => as_gzip("gzip", "-cd", words),
+        "zstd" | "zstdmt" => as_zstd("zstd", words),
+        "unzstd" => as_zstd("unzstd", words),
+        "zstdcat" => as_zstd("zstdcat", words),
+        _ => as_gzip("bgzip", "", words),
+    }
+}
+
+priv fn variable(name: str) -> Option<Vec<u8>> needs { std.sys.Host } {
+    if std.os.env_bytes(name) is .Some(v) { .Some(v.view_of().to_vec()) } else { .None }
+}
+
+priv fn print(text: str) -> u8 needs { std.sys.Host } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text))
+    0
+}
+
+/// Run as gzip, with `first` before the other arguments, or as bgzip.
+priv fn as_gzip(program: str, first: str, words: Vec<Vec<u8>>) -> u8 needs { bgzip.files.System } {
+    let all: Vec<Vec<u8>> = if first == "" { [] } else { [std.bytes.of_str(first)] }
+    for w in words { all.push(w.clone()) }
+    let args = try { bgzip.cli.parse(program, program == "gzip", all, variable("GZIP"))? } catch {
         e => {
-            bgzip.files.complain(e.message)
-            std.sys.Stdio.eprintln("Try 'bgzip --help' for the options.")
+            bgzip.files.complain(program, e.message)
+            if e.hint { std.sys.Stdio.eprintln("Try `$program --help' for more information.") }
             return 1
         }
     }
     match args.mode {
-        .Help => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(bgzip.cli.HELP)); 0 }
-        .Version => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bgzip ${bgzip.cli.VERSION}\n")); 0 }
+        .Help => print(bgzip.cli.help(args)),
+        .Version => print(if program == "gzip" { "gzip 1.12-compatible (bgzip ${bgzip.cli.VERSION})\n$LICENSE" } else { "bgzip ${bgzip.cli.VERSION}\n" }),
+        .License => print(LICENSE),
         .Bench => bgzip.bench.run(args),
-        _ => bgzip.files.run(args).code(),
+        _ => bgzip.files.run(args),
     }
+}
+
+priv fn as_zstd(name: str, words: Vec<Vec<u8>>) -> u8 needs { bgzip.files.System } {
+    let args = bgzip.zstd_cli.Args.named(name)
+    if variable("ZSTD_CLEVEL") is .Some(v) {
+        if bgzip.zstd_cli.from_variable("ZSTD_CLEVEL", v, true) is .Some(n) { args.set_level(n) }
+    }
+    if variable("ZSTD_NBTHREADS") is .Some(v) {
+        if bgzip.zstd_cli.from_variable("ZSTD_NBTHREADS", v, false) is .Some(n) { args.threads = n.to_u64() }
+    }
+    let wrong: Option<bgzip.zstd_cli.Usage> = try { args.read(words)?; .None } catch { e => .Some(e) }
+    if wrong is .Some(e) {
+        std.sys.Stdio.eprintln(if e.message == "" { "Incorrect parameters \n${bgzip.zstd_cli.help(false)}" } else { e.message })
+        return e.status
+    }
+    let status = match args.mode {
+        .Help => print(bgzip.zstd_cli.help(true)),
+        .ShortHelp => print(bgzip.zstd_cli.help(false)),
+        .Version => print(if args.loud < 2 { "${bgzip.zstd_cli.LIKE}\n" } else { "${bgzip.zstd_cli.banner()}\n" }),
+        .Bench => bgzip.zstd_cli.bench(args),
+        _ => bgzip.zstd_cli.run(mut args),
+    }
+    if args.pause {
+        std.sys.Stdio.eprintln("Press enter to continue... ")
+        let _ = bgzip.terminal.answer()
+    }
+    status
 }
