@@ -1,7 +1,7 @@
 #!/bin/sh
 # Get what the benchmarks need: `fetch.sh corpus` for the Silesia corpus, `fetch.sh rivals` for
 # the C libraries and the `zstd` command that `bgzip` is measured against, and `fetch.sh tools` for
-# the other fast programs (Linux only; needs cmake, autoconf, automake, libtool, and nasm on x86-64).
+# the other fast programs (Linux only; needs cmake, and nasm on x86-64).
 set -eu
 cd "$(dirname "$0")"
 
@@ -38,24 +38,26 @@ tools() {
     [ ! -e tools/done ] || return 0
     src=$(mktemp -d)
     mkdir -p tools
-    get() { git clone -q --depth 1 -b "$1" "https://github.com/$2" "$src/$3"; }
+    get() { git -c advice.detachedHead=false clone -q --depth 1 -b "$1" "https://github.com/$2" "$src/$3"; }
+    # What a build prints only matters if it fails.
+    quietly() { "$@" >"$src/log" 2>&1 || { tail -40 "$src/log"; exit 1; }; }
 
     get v1.27 ebiggers/libdeflate libdeflate
-    cmake -S "$src/libdeflate" -B "$src/libdeflate/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-    cmake --build "$src/libdeflate/build" -j4 --target libdeflate-gzip >/dev/null
+    quietly cmake -S "$src/libdeflate" -B "$src/libdeflate/build" -DCMAKE_BUILD_TYPE=Release
+    quietly cmake --build "$src/libdeflate/build" -j4 --target libdeflate-gzip
     find "$src/libdeflate/build" -name libdeflate-gzip -type f -exec cp {} tools/ \;
 
     get 2.3.3 zlib-ng/zlib-ng zlib-ng
-    cmake -S "$src/zlib-ng" -B "$src/zlib-ng/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF >/dev/null
-    cmake --build "$src/zlib-ng/build" -j4 --target minigzip >/dev/null
+    quietly cmake -S "$src/zlib-ng" -B "$src/zlib-ng/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+    quietly cmake --build "$src/zlib-ng/build" -j4 --target minigzip
     find "$src/zlib-ng/build" -name minigzip -type f -exec cp {} tools/ \;
 
     get v2.32.1 intel/isa-l isa-l
-    (cd "$src/isa-l" && ./autogen.sh && ./configure --disable-shared && make -j4 programs/igzip) >/dev/null 2>&1
+    quietly make -C "$src/isa-l" -f Makefile.unx -j4 progs
     cp "$src/isa-l/programs/igzip" tools/
 
     get v1.6.0 facebook/zstd zstd
-    make -s -C "$src/zstd/contrib/pzstd" pzstd -j4 >/dev/null
+    quietly make -C "$src/zstd/contrib/pzstd" -j4 pzstd
     cp "$src/zstd/contrib/pzstd/pzstd" tools/
 
     case $(uname -m) in

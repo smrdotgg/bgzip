@@ -116,7 +116,7 @@ jobs:
           path: bench/tools
           key: tools-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh') }}
       - if: steps.tools.outputs.cache-hit != 'true'
-        run: sudo apt-get install -yq --no-install-recommends cmake autoconf automake libtool nasm
+        run: sudo apt-get install -yq --no-install-recommends cmake nasm
       - run: bench/fetch.sh tools
       - run: bench/fetch.sh rivals
       - run: bench/build.sh
