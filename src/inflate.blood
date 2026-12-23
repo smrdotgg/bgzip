@@ -37,7 +37,7 @@ pub const WINDOW: u64 = 32_768
 priv const OUT_SIZE: u64 = WINDOW + 262_144
 
 /// Free output one turn of the fast loop may need: literals, the longest match and a wide copy.
-priv const OUT_SLACK: u64 = (6 + 511) * 2 + bgzip.copy.SLACK
+priv const OUT_SLACK: u64 = 6 + 511 + bgzip.copy.SLACK
 
 /// Unread input a caller should supply unless the input has ended. It covers the largest dynamic
 /// block header (under 570 bytes).
@@ -95,8 +95,6 @@ pub struct Decoder {
     priv lit: Vec<[u32; 8_192]>
     priv dist: Vec<[u32; 512]>
     priv fixed_loaded: bool
-    /// Whether output is in units of two bytes, see `Chunk`.
-    priv wide: bool
     priv out: Vec<[u8; 294_912]>
     /// The end of the output so far, and where the last run began.
     priv pos: u64
@@ -112,7 +110,6 @@ pub fn Decoder.new() -> Decoder {
         lit: std.Vec.filled<[u32; 8_192]>(1, [0; 8_192]),
         dist: std.Vec.filled<[u32; 512]>(1, [0; 512]),
         fixed_loaded: false,
-        wide: false,
         out: std.Vec.filled<[u8; 294_912]>(1, [0; 294_912]),
         pos: 0,
         from: 0,
@@ -125,7 +122,6 @@ pub fn Decoder.reset(mut d: Decoder) {
     d.stage = .Header
     d.last = false
     d.stored_left = 0
-    d.wide = false
     d.pos = 0
     d.from = 0
 }
@@ -313,21 +309,25 @@ priv fn next_reversed(code: u64, len: u64) -> u64 {
 /// Decode until the stream ends, the input runs short or the output buffer is full. `final` says no
 /// input follows `input`. Also stop between blocks, once that many bits of `input` are used.
 pub fn Decoder.run(mut d: Decoder, input: [u8], mut at: u64, final: bool, stop: u64 = NEVER) -> Status fails { Error } {
-    if d.pos > OUT_SIZE - OUT_SLACK {
-        let history = if d.wide { 2 * WINDOW } else { WINDOW }
-        d.out[0].copy_within(0, d.pos - history, history)
-        d.pos = history
-    }
-    d.from = d.pos
+    make_room(mut d)
     let status = d.advance(input, mut at, final, stop)?
     give_back(mut at, mut d.bits)
     status
 }
 
-priv const NEVER: u64 = 1 << 63
+priv const NEVER: u64 = 1 << 62
 
 /// How many bits of the input are used, with `at` where `run` left it.
 pub fn Decoder.used(d: Decoder, at: u64) -> u64 { at * 8 - d.bits.count }
+
+/// Get ready for more output: if the buffer is full, move the history to the front.
+priv fn make_room(mut d: Decoder) {
+    if d.pos > OUT_SIZE - OUT_SLACK {
+        d.out[0].copy_within(0, d.pos - WINDOW, WINDOW)
+        d.pos = WINDOW
+    }
+    d.from = d.pos
+}
 
 /// Return whole unread bytes from the bit buffer to the input. The caller may drop what lies
 /// before `at`, so nothing may be owed to it later.
@@ -354,15 +354,10 @@ priv fn Decoder.advance(mut d: Decoder, input: [u8], mut at: u64, final: bool, s
                 read_header(mut d, input, mut at)?
             }
             .Stored => {
-                let unit: u64 = if d.wide { 2 } else { 1 }
-                let n = std.num.min(d.stored_left, std.num.min(input.len() - at, (OUT_SIZE - d.pos) / unit))
-                if d.wide {
-                    for i in 0..n { std.bytes.store_u16_le_slice(mut d.out[0], d.pos + 2 * i, input[at + i].to_u16()) }
-                } else {
-                    let _ = std.slice.copy_bytes(mut d.out[0][d.pos..d.pos + n], input[at..at + n])
-                }
+                let n = std.num.min(d.stored_left, std.num.min(input.len() - at, OUT_SIZE - d.pos))
+                let _ = std.slice.copy_bytes(mut d.out[0][d.pos..d.pos + n], input[at..at + n])
                 at += n
-                d.pos += n * unit
+                d.pos += n
                 d.stored_left -= n
                 if d.stored_left == 0 { d.stage = .Header; continue }
                 if at == input.len() {
@@ -372,15 +367,11 @@ priv fn Decoder.advance(mut d: Decoder, input: [u8], mut at: u64, final: bool, s
                 return .NeedOutput
             }
             .Codes => {
-                let ended = if d.wide {
-                    decode_wide(input, mut at, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos)?
-                } else {
-                    decode_plain(input, mut at, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos)?
-                }
+                let ended = decode_fast(input, mut at, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos)?
                 if ended { d.stage = .Header; continue }
                 if d.pos > OUT_SIZE - OUT_SLACK { return .NeedOutput }
                 if !final && input.len() - at < 64 { return .NeedInput }
-                match decode_careful(input, mut at, final, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos, d.wide)? {
+                match decode_careful(input, mut at, final, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos)? {
                     .Done => { d.stage = .Header }
                     .NeedInput => return .NeedInput
                     .NeedOutput | .Between => return .NeedOutput
@@ -508,13 +499,12 @@ priv fn load_tables(mut d: Decoder, lit_lens: [u8], dist_lens: [u8]) fails { Err
 ///
 /// Each turn starts with the next entry already loaded from bits that were in the buffer before
 /// the refill, so the refill and the table lookup don't wait for each other.
-@inline(always)
+@inline(never)
 @overflow(wrap)
 priv fn decode_fast(
     input: [u8], mut at_io: u64, mut bits_io: Bits, lit: [u32; 8_192], dist: [u32; 512],
-    mut out: [u8; 294_912], mut pos_io: u64, wide: bool,
+    mut out: [u8; 294_912], mut pos_io: u64,
 ) -> bool fails { Error } {
-    let unit: u64 = if wide { 2 } else { 1 }
     let in_len = input.len()
     if in_len < 32 { return false }
     let in_safe = in_len - 32
@@ -540,22 +530,22 @@ priv fn decode_fast(
         count -= e.to_u64()
         // Up to two entries of 11 bits for literals, then a length of 20: 42 of the 56 bits.
         if (e & LITERAL) != 0 {
-            put_literals(mut out, pos, e, wide)
-            pos += (1 + ((e >> 24) & 1).to_u64()) * unit
+            std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
+            pos += 1 + ((e >> 24) & 1).to_u64()
             e = lit[buffer & LIT_MASK]
             before = buffer
             buffer >>= (e & 63).to_u64()
             count -= e.to_u64()
             if (e & LITERAL) != 0 {
-                put_literals(mut out, pos, e, wide)
-                pos += (1 + ((e >> 24) & 1).to_u64()) * unit
+                std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
+                pos += 1 + ((e >> 24) & 1).to_u64()
                 e = lit[buffer & LIT_MASK]
                 before = buffer
                 buffer >>= (e & 63).to_u64()
                 count -= e.to_u64()
                 if (e & LITERAL) != 0 {
-                    put_literals(mut out, pos, e, wide)
-                    pos += (1 + ((e >> 24) & 1).to_u64()) * unit
+                    std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
+                    pos += 1 + ((e >> 24) & 1).to_u64()
                     e = lit[buffer & LIT_MASK]
                     continue
                 }
@@ -569,8 +559,8 @@ priv fn decode_fast(
                 buffer >>= (e & 63).to_u64()
                 count -= e.to_u64()
                 if (e & LITERAL) != 0 {
-                    put(mut out, pos, (e >> 8).to_u8(), wide)
-                    pos += unit
+                    out[pos] = (e >> 8).to_u8()
+                    pos += 1
                     e = lit[buffer & LIT_MASK]
                     continue
                 }
@@ -582,8 +572,8 @@ priv fn decode_fast(
             }
         }
         // Written whether or not it's there: the match overwrites it if not.
-        put(mut out, pos, (e >> 22).to_u8(), wide)
-        pos += ((e >> 12) & 1).to_u64() * unit
+        out[pos] = (e >> 22).to_u8()
+        pos += ((e >> 12) & 1).to_u64()
         let extra = (before & ((1u64 << (e & 63).to_u64()) - 1)) >> ((e >> 6) & 15).to_u64()
         let length = (((e >> 13) & 511).to_u64() + extra) & 511
 
@@ -607,9 +597,9 @@ priv fn decode_fast(
         buffer >>= (de & 63).to_u64()
         count -= de.to_u64()
         e = lit[buffer & LIT_MASK]
-        if distance * unit > pos { pos_io = pos; fail .Corrupt }
-        bgzip.copy.matched(mut out, pos, distance * unit, length * unit)
-        pos += length * unit
+        if distance > pos { pos_io = pos; fail .Corrupt }
+        bgzip.copy.matched(mut out, pos, distance, length)
+        pos += length
     }
     at_io = at
     pos_io = pos
@@ -617,39 +607,12 @@ priv fn decode_fast(
     ended
 }
 
-@inline(never)
-priv fn decode_plain(
-    input: [u8], mut at: u64, mut bits: Bits, lit: [u32; 8_192], dist: [u32; 512], mut out: [u8; 294_912], mut pos: u64,
-) -> bool fails { Error } { decode_fast(input, mut at, mut bits, lit, dist, mut out, mut pos, false)? }
-
-@inline(never)
-priv fn decode_wide(
-    input: [u8], mut at: u64, mut bits: Bits, lit: [u32; 8_192], dist: [u32; 512], mut out: [u8; 294_912], mut pos: u64,
-) -> bool fails { Error } { decode_fast(input, mut at, mut bits, lit, dist, mut out, mut pos, true)? }
-
-/// Write one byte as one unit.
-@inline(always)
-priv fn put(mut out: [u8; 294_912], pos: u64, byte: u8, wide: bool) {
-    if wide { std.bytes.store_u16_le_slice(mut out, pos, byte.to_u16()) } else { out[pos] = byte }
-}
-
-/// Write the one or two literals of `e`. The second is written even if it isn't there.
-@inline(always)
-priv fn put_literals(mut out: [u8; 294_912], pos: u64, e: u32, wide: bool) {
-    if wide {
-        std.bytes.store_u32_le_slice(mut out, pos, ((e >> 8) & 0xff) | (e & 0xff_0000))
-    } else {
-        std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
-    }
-}
-
 /// One entry at a time with every limit checked: the last bytes of a stream.
 @overflow(wrap)
 priv fn decode_careful(
     input: [u8], mut at: u64, final: bool, mut b: Bits, lit: [u32; 8_192], dist: [u32; 512],
-    mut out: [u8; 294_912], mut pos: u64, wide: bool,
+    mut out: [u8; 294_912], mut pos: u64,
 ) -> Status fails { Error } {
-    let unit: u64 = if wide { 2 } else { 1 }
     loop {
         if !final && input.len() - at < 16 { return .NeedInput }
         if OUT_SIZE - pos < OUT_SLACK { return .NeedOutput }
@@ -662,11 +625,11 @@ priv fn decode_careful(
         }
         let bits = take(mut b, (e & 63).to_u64())?
         if (e & LITERAL) != 0 {
-            put(mut out, pos, (e >> 8).to_u8(), wide)
-            pos += unit
+            out[pos] = (e >> 8).to_u8()
+            pos += 1
             if (e & PAIR) != 0 {
-                put(mut out, pos, (e >> 16).to_u8(), wide)
-                pos += unit
+                out[pos] = (e >> 16).to_u8()
+                pos += 1
             }
             continue
         }
@@ -675,8 +638,8 @@ priv fn decode_careful(
             return .Done
         }
         if (e & AFTER_LITERAL) != 0 {
-            put(mut out, pos, (e >> 22).to_u8(), wide)
-            pos += unit
+            out[pos] = (e >> 22).to_u8()
+            pos += 1
         }
         let length = ((e >> 13) & 511).to_u64() + (bits >> ((e >> 6) & 15).to_u64())
         refill(input, mut at, mut b)
@@ -689,8 +652,8 @@ priv fn decode_careful(
         if (de & DIST_EXCEPTIONAL) != 0 { fail .Corrupt }
         let far = take(mut b, (de & 63).to_u64())? >> ((de >> 6) & 15).to_u64()
         let distance = (de >> 16).to_u64() + far
-        if distance * unit > pos { fail .Corrupt }
-        for i in 0..length * unit { out[pos + i] = out[pos + i - distance * unit] }
-        pos += length * unit
+        if distance > pos { fail .Corrupt }
+        for i in 0..length { out[pos + i] = out[pos + i - distance] }
+        pos += length
     }
 }

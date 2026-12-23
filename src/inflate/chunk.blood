@@ -1,14 +1,13 @@
 /// Decoding a piece from the middle of a DEFLATE stream, so that several threads can work on one.
 ///
 /// Such a piece has two problems. Nothing says where its first block starts, so `explore` tries
-/// every bit for one that makes sense as a header. And its matches reach back into the 32 KiB
-/// before it, which another thread is still working on. So output is first made of units of two
-/// bytes: either a literal, or a mark for a byte of that history. `resolve` replaces the marks
-/// once the history is known. When there are no more marks within reach of a match, the rest is
-/// decoded to bytes as usual.
+/// every bit for one that makes sense as a header. And its matches reach back into output that
+/// another thread is still working on, so all it makes is a list of steps: how many literals to
+/// copy, and then which match. Working out the codes is most of the work. `Decoder.play` then
+/// makes the output from that, in order.
 ///
-/// None of this decides what the output is. The thread that puts the pieces together only takes
-/// one that starts at the very bit where the output before it ends, and decodes the rest itself.
+/// A chunk may have started at something that only looked like a block. Whoever puts the pieces
+/// together has to make sure that one starts at the very bit where the output so far ends.
 namespace bgzip.inflate
 
 pub struct Chunk {
@@ -24,80 +23,60 @@ pub struct Chunk {
     pub final: bool
     /// The bits of `data` between which it was decoded, if anything was. A block starts at both.
     pub found: Option<(u64, u64)>
-    /// The output: marked units, then bytes.
-    priv marked: Pile
-    priv plain: Pile
-    priv plain_crc: u32
-    /// What comes before the output, for `resolve`, which leaves the marked part in `resolved`.
-    pub before: Vec<u8>
-    priv resolved: Pile
-    pub crc: u32
+    /// The literals, and 4 bytes per step. See `step`.
+    priv literals: Vec<u8>
+    priv steps: Vec<u8>
+    /// How many bytes of each there are, and how many of them have been played.
+    priv made: Made
+    priv played: Made
 }
 
-pub fn Chunk.new() -> Chunk {
+/// Places in a chunk's lists. Literals from `run` on aren't part of a step yet.
+@derive(Copy)
+priv struct Made { literals: u64, run: u64, steps: u64 }
+
+priv const NOTHING: Made = Made { literals: 0, run: 0, steps: 0 }
+
+/// For shares of up to `share` bytes of input.
+pub fn Chunk.new(share: u64) -> Chunk {
     Chunk {
         index: 0, data: [], from: 0, to: 0, len: 0, base: 0, final: false, found: .None,
-        marked: Pile.new(), plain: Pile.new(), plain_crc: 0, before: [], resolved: Pile.new(), crc: 0,
+        // Most data has far fewer of both, and memory that's never touched costs nothing.
+        literals: std.Vec.zeroed_u8(3 * share + LEAST_ROOM), steps: std.Vec.zeroed_u8(4 * share + LEAST_ROOM),
+        made: NOTHING, played: NOTHING,
     }
 }
 
-/// Bytes that are added a buffer at a time, in memory that's kept for the next chunk.
-priv struct Pile { data: Vec<u8>, len: u64 }
+priv const LEAST_ROOM: u64 = 1 << 20
 
-priv fn Pile.new() -> Pile { Pile { data: [], len: 0 } }
+/// A step: `run` literals (8 bits), then a match of `length` (8 bits, less 3) from `distance` back
+/// (16 bits). A distance of 0 is for no match.
+@inline(always)
+@overflow(wrap)
+priv fn step(run: u64, length: u64, distance: u64) -> u32 { (run | ((length - 3) << 8) | (distance << 16)).to_u32() }
 
-priv fn Pile.add(mut p: Pile, more: [u8]) {
-    let end = p.len + more.len()
-    p.reserve(end)
-    let _ = std.slice.copy_bytes(mut p.data[p.len..end], more)
-    p.len = end
-}
+priv const MOST_RUN: u64 = 255
 
-priv fn Pile.reserve(mut p: Pile, size: u64) {
-    // By little more than it takes: all of it is written to, which costs time even if it's never used.
-    if p.data.len() < size { p.data.resize_u8(size + size / 4, 0) }
-}
-
-priv fn Pile.all(p: Pile) -> [u8] { p.data.view_of()[0..p.len] }
-
-/// How large its output is.
-pub fn Chunk.size(c: Chunk) -> u64 { c.marked.len / 2 + c.plain.len }
-
-/// Its output, in two parts, once it's resolved.
-pub fn Chunk.start(c: Chunk) -> [u8] { c.resolved.all() }
-pub fn Chunk.rest(c: Chunk) -> [u8] { c.plain.all() }
-
-/// The mark for the byte `i` of the history is `MARK + i`.
-priv const MARK: u64 = 0x8000
-
-/// Decode as many whole blocks as start in the chunk's share of the input, but stop once there are
-/// `most` bytes of output, before the stream's last block, and at anything that's wrong.
-pub fn Decoder.explore(mut d: Decoder, mut c: Chunk, most: u64) {
+/// Decode as many whole blocks as start in the chunk's share of the input, but stop before the
+/// stream's last block, at anything that's wrong, and when the lists are full.
+pub fn Decoder.explore(mut d: Decoder, mut c: Chunk) {
     c.found = .None
     let data = c.data.view_of()[0..c.len]
     let bit = c.from * 8
     while d.find_block(data, bit, c.to * 8) is .Some(start) {
-        c.marked.len = 0
-        c.plain.len = 0
-        c.plain_crc = 0
+        c.made = NOTHING
+        c.played = NOTHING
         let end = start
         let at: u64 = 0
-        d.jump_wide(data, mut at, start)
-        while end < c.to * 8 && c.marked.len / 2 + c.plain.len < most {
-            let marked = c.marked.len
-            let plain = c.plain.len
-            let crc = c.plain_crc
-            if !is_last(data, end) && d.one_block(data, mut at, c.final, end, mut c.marked, mut c.plain, mut crc) {
-                c.plain_crc = crc
-                end = d.used(at)
-                if d.wide { d.narrow() }
-                continue
-            }
-            c.marked.len = marked
-            c.plain.len = plain
-            break
+        d.jump(data, mut at, start)
+        while end < c.to * 8 && !is_last(data, end) {
+            let made = c.made
+            if !(try { d.list_block(data, mut at, mut c.literals.view_of_mut(), mut c.steps.view_of_mut(), mut made)? } catch { _ => false }) { break }
+            c.made = made
+            end = d.used(at)
         }
         if end > start {
+            finish_run(mut c.steps, mut c.made)
             c.found = .Some((start, end))
             return
         }
@@ -108,28 +87,200 @@ pub fn Decoder.explore(mut d: Decoder, mut c: Chunk, most: u64) {
 
 priv fn is_last(data: [u8], bit: u64) -> bool { ((data[bit >> 3] >> (bit & 7).to_u8()) & 1) == 1 }
 
-/// Decode the block at bit `start`. Returns whether that worked.
-priv fn Decoder.one_block(
-    mut d: Decoder, data: [u8], mut at: u64, final: bool, start: u64, mut marked: Pile, mut plain: Pile, mut crc: u32,
-) -> bool {
-    loop {
-        let status = try { d.run(data, mut at, final, start + 1)? } catch { _ => return false }
-        if d.wide {
-            marked.add(d.fresh())
-        } else {
-            crc = std.hash.crc32_from(crc, d.fresh())
-            plain.add(d.fresh())
-        }
-        match status {
-            .Between => { return true }
-            .NeedOutput => {}
-            .NeedInput | .Done => { return false }
-        }
+/// List what the block at `at` is made of. Returns whether all of it was there and had room.
+priv fn Decoder.list_block(
+    mut d: Decoder, data: [u8], mut at: u64, mut literals: [u8], mut steps: [u8], mut made: Made,
+) -> bool fails { Error } {
+    if data.len() - at < IN_SLACK { return false }
+    read_header(mut d, data, mut at)?
+    if d.stage is .Codes {
+        let ended = list_fast(data, mut at, mut d.bits, d.lit[0], d.dist[0], mut literals, mut steps, mut made)?
+        give_back(mut at, mut d.bits)
+        return ended
+    }
+    let n = d.stored_left
+    if data.len() - at < n || literals.len() - made.literals < n + SPARE { return false }
+    let _ = std.slice.copy_bytes(mut literals[made.literals..made.literals + n], data[at..at + n])
+    made.literals += n
+    at += n
+    true
+}
+
+/// Room to leave in either list: for a few literals more than there are, and for the steps of a run.
+priv const SPARE: u64 = 32
+
+/// Turn literals that aren't part of a step yet into steps of their own.
+priv fn finish_run(mut steps: [u8], mut made: Made) {
+    while made.run < made.literals && steps.len() - made.steps >= 4 {
+        let n = std.num.min<u64>(made.literals - made.run, MOST_RUN)
+        std.bytes.store_u32_le_slice(mut steps, made.steps, step(n, 3, 0))
+        made.steps += 4
+        made.run += n
     }
 }
 
+/// `decode_fast` with lists for its output. Returns whether the block ended, which it has to before
+/// the last 32 bytes of the input.
+@inline(never)
+@overflow(wrap)
+priv fn list_fast(
+    input: [u8], mut at_io: u64, mut bits_io: Bits, lit: [u32; 8_192], dist: [u32; 512],
+    mut literals: [u8], mut steps: [u8], mut made: Made,
+) -> bool fails { Error } {
+    let in_len = input.len()
+    if in_len < 32 || literals.len() < SPARE || steps.len() < SPARE { return false }
+    let in_safe = in_len - 32
+    let literals_safe = literals.len() - SPARE
+    let steps_safe = steps.len() - SPARE
+    let at = at_io
+    let pos = made.literals
+    let run = made.run
+    let next = made.steps
+    let buffer = bits_io.buffer
+    // Only the low 6 bits of `count` mean anything, so entries are subtracted whole.
+    let count = bits_io.count
+    if at > in_safe || count > 63 { return false }
+
+    buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+    at += (63 - (count & 63)) >> 3
+    count |= 56
+    let e = lit[buffer & LIT_MASK]
+    let ended = false
+    while at <= in_safe && pos <= literals_safe && next <= steps_safe {
+        buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+        at += (63 - (count & 63)) >> 3
+        count |= 56
+        let before = buffer
+        buffer >>= (e & 63).to_u64()
+        count -= e.to_u64()
+        // Up to two entries of 11 bits for literals, then a length of 20: 42 of the 56 bits.
+        if (e & LITERAL) != 0 {
+            std.bytes.store_u16_le_slice(mut literals, pos, (e >> 8).to_u16())
+            pos += 1 + ((e >> 24) & 1).to_u64()
+            e = lit[buffer & LIT_MASK]
+            before = buffer
+            buffer >>= (e & 63).to_u64()
+            count -= e.to_u64()
+            if (e & LITERAL) != 0 {
+                std.bytes.store_u16_le_slice(mut literals, pos, (e >> 8).to_u16())
+                pos += 1 + ((e >> 24) & 1).to_u64()
+                e = lit[buffer & LIT_MASK]
+                before = buffer
+                buffer >>= (e & 63).to_u64()
+                count -= e.to_u64()
+                if (e & LITERAL) != 0 {
+                    std.bytes.store_u16_le_slice(mut literals, pos, (e >> 8).to_u16())
+                    pos += 1 + ((e >> 24) & 1).to_u64()
+                    e = lit[buffer & LIT_MASK]
+                    continue
+                }
+            }
+        }
+        if (e & EXCEPTIONAL) != 0 {
+            if (e & SUBTABLE) != 0 {
+                let sub = buffer & ((1u64 << ((e >> 6) & 15).to_u64()) - 1)
+                e = lit[((e >> 16).to_u64() + sub) & (LIT_SIZE - 1)]
+                before = buffer
+                buffer >>= (e & 63).to_u64()
+                count -= e.to_u64()
+                if (e & LITERAL) != 0 {
+                    literals[pos] = (e >> 8).to_u8()
+                    pos += 1
+                    e = lit[buffer & LIT_MASK]
+                    continue
+                }
+            }
+            if (e & EXCEPTIONAL) != 0 {
+                if (e & END) == 0 { fail .Corrupt }
+                ended = true
+                break
+            }
+        }
+        // Written whether or not it's there: the next one overwrites it if not.
+        literals[pos] = (e >> 22).to_u8()
+        pos += ((e >> 12) & 1).to_u64()
+        let extra = (before & ((1u64 << (e & 63).to_u64()) - 1)) >> ((e >> 6) & 15).to_u64()
+        let length = (((e >> 13) & 511).to_u64() + extra) & 511
+
+        // A distance takes 28 bits, and the next turn's lookup 11 more.
+        if (count & 63) < 40 {
+            buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
+            at += (63 - (count & 63)) >> 3
+            count |= 56
+        }
+        let de = dist[buffer & DIST_MASK]
+        if (de & DIST_EXCEPTIONAL) != 0 {
+            if (de & SUBTABLE) == 0 { fail .Corrupt }
+            buffer >>= DIST_BITS
+            count -= DIST_BITS
+            let sub = buffer & ((1u64 << ((de >> 6) & 15).to_u64()) - 1)
+            de = dist[(((de >> 16) & 0x7fff).to_u64() + sub) & (DIST_SIZE - 1)]
+            if (de & DIST_EXCEPTIONAL) != 0 { fail .Corrupt }
+        }
+        let far = (buffer & ((1u64 << (de & 63).to_u64()) - 1)) >> ((de >> 6) & 15).to_u64()
+        let distance = (de >> 16).to_u64() + far
+        buffer >>= (de & 63).to_u64()
+        count -= de.to_u64()
+        e = lit[buffer & LIT_MASK]
+        if pos - run > MOST_RUN {
+            let long = Made { literals: pos - (pos - run) % (MOST_RUN + 1), run, steps: next }
+            finish_run(mut steps, mut long)
+            run = long.run
+            next = long.steps
+            if next > steps_safe || pos - run > MOST_RUN { break }
+        }
+        std.bytes.store_u32_le_slice(mut steps, next, step(pos - run, length, distance))
+        next += 4
+        run = pos
+    }
+    at_io = at
+    bits_io = Bits { buffer, count: count & 63 }
+    made = Made { literals: pos, run, steps: next }
+    ended
+}
+
+/// Make output from what `c` lists, as much as there's room for. Returns whether that was all. There
+/// have to be 32 KiB of output before the first of it.
+@overflow(wrap)
+pub fn Decoder.play(mut d: Decoder, mut c: Chunk) -> bool {
+    make_room(mut d)
+    play_steps(c.literals, c.steps.view_of()[0..c.made.steps], mut c.played, mut d.out[0], mut d.pos)
+    c.played.steps == c.made.steps
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn play_steps(literals: [u8], steps: [u8], mut played: Made, mut out: [u8; 294_912], mut pos_io: u64) {
+    let from = played.literals
+    let next = played.steps
+    let pos = pos_io
+    while next < steps.len() && pos <= OUT_SIZE - OUT_SLACK {
+        let s = std.bytes.load_u32_le(steps, next).to_u64()
+        next += 4
+        let run = s & 0xff
+        std.simd.u8x16.store(std.simd.u8x16.load(literals, from), mut out, pos)
+        if run > 16 {
+            let i: u64 = 16
+            while i < run {
+                std.simd.u8x16.store(std.simd.u8x16.load(literals, from + i), mut out, pos + i)
+                i += 16
+            }
+        }
+        from += run
+        pos += run
+        let distance = s >> 16
+        if distance == 0 { continue }
+        let length = ((s >> 8) & 0xff) + 3
+        bgzip.copy.matched(mut out, pos, distance, length)
+        pos += length
+    }
+    played.literals = from
+    played.steps = next
+    pos_io = pos
+}
+
 /// Go to bit `bit` of `data`, where a block starts.
-priv fn Decoder.jump(mut d: Decoder, data: [u8], mut at: u64, bit: u64) {
+pub fn Decoder.jump(mut d: Decoder, data: [u8], mut at: u64, bit: u64) {
     at = bit >> 3
     d.bits = Bits { buffer: 0, count: 0 }
     if (bit & 7) != 0 {
@@ -139,44 +290,6 @@ priv fn Decoder.jump(mut d: Decoder, data: [u8], mut at: u64, bit: u64) {
     d.stage = .Header
     d.last = false
     d.stored_left = 0
-}
-
-priv fn Decoder.jump_wide(mut d: Decoder, data: [u8], mut at: u64, bit: u64) {
-    d.jump(data, mut at, bit)
-    for i in 0..WINDOW { std.bytes.store_u16_le_slice(mut d.out[0], 2 * i, (MARK + i).to_u16()) }
-    d.wide = true
-    d.pos = 2 * WINDOW
-    d.from = d.pos
-}
-
-/// Go on at bit `bit` of `data`, where a block starts, after output that ends with `before`.
-pub fn Decoder.go_on(mut d: Decoder, data: [u8], mut at: u64, bit: u64, before: [u8]) {
-    d.jump(data, mut at, bit)
-    let _ = std.slice.copy_bytes(mut d.out[0][0..WINDOW], before)
-    d.wide = false
-    d.pos = WINDOW
-    d.from = d.pos
-}
-
-/// The last 32 KiB of output. There has to be that much.
-pub fn Decoder.history(d: Decoder) -> [u8] { d.out[0][d.pos - WINDOW..d.pos] }
-
-/// Go from marked units to bytes if a match can't reach a mark any more.
-@overflow(wrap)
-priv fn Decoder.narrow(mut d: Decoder) {
-    let start = d.pos - 2 * WINDOW
-    // Marks tend to be everywhere or nowhere, so this usually ends soon if there are any.
-    let at = d.pos
-    while at > start {
-        at -= 8
-        if (std.bytes.load_u64_le(d.out[0], at) & 0x8000_8000_8000_8000) != 0 { return }
-    }
-    let bytes = std.Vec.zeroed_u8(WINDOW)
-    for i in 0..WINDOW { bytes[i] = d.out[0][start + 2 * i] }
-    let _ = std.slice.copy_bytes(mut d.out[0][0..WINDOW], bytes)
-    d.wide = false
-    d.pos = WINDOW
-    d.from = d.pos
 }
 
 /// The first bit in `from..to` where a block with codes of its own starts, going by its header.
@@ -223,71 +336,4 @@ priv fn has_whole_precode(data: [u8], bit: u64) -> bool {
         lens >>= 3
     }
     sum == 128
-}
-
-/// What each unit stands for, `before` being what comes before the chunk.
-priv fn meanings(before: [u8]) -> [u8; 65_536] {
-    let table = [0u8; 65_536]
-    for i in 0..256u64 { table[i] = i.to_u8() }
-    let _ = std.slice.copy_bytes(mut table[MARK..MARK + WINDOW], before)
-    table
-}
-
-/// Turn the units in `marked[from..]` into the bytes they stand for.
-@overflow(wrap)
-priv fn replace(marked: [u8], from: u64, table: [u8; 65_536], mut out: [u8]) {
-    let n = out.len()
-    let i: u64 = 0
-    // Marks come in long stretches with few gaps, and so does what's free of them.
-    while i + 32 <= n {
-        let marks: u64 = 0
-        for k in 0..8u64 { marks |= std.bytes.load_u64_le(marked, from + 2 * i + 8 * k) }
-        let free = (marks & 0x8000_8000_8000_8000) == 0
-        for k in 0..8u64 {
-            let four = std.bytes.load_u64_le(marked, from + 2 * i + 8 * k)
-            let bytes = if free { narrowed(four) } else { looked_up(four, table) }
-            std.bytes.store_u32_le_slice(mut out, i + 4 * k, bytes)
-        }
-        i += 32
-    }
-    while i < n {
-        out[i] = table[std.bytes.load_u16_le(marked, from + 2 * i).to_u64() & 0xffff]
-        i += 1
-    }
-}
-
-/// The low bytes of four units.
-@inline(always)
-@overflow(wrap)
-priv fn narrowed(four: u64) -> u32 {
-    let two = (four | (four >> 8)) & 0x0000_ffff_0000_ffff
-    ((two | (two >> 16)) & 0xffff_ffff).to_u32()
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn looked_up(four: u64, table: [u8; 65_536]) -> u32 {
-    table[four & 0xffff].to_u32() | (table[(four >> 16) & 0xffff].to_u32() << 8)
-        | (table[(four >> 32) & 0xffff].to_u32() << 16) | (table[four >> 48].to_u32() << 24)
-}
-
-/// The last 32 KiB of what comes before the chunk and its output together.
-pub fn Chunk.history(c: Chunk) -> Vec<u8> {
-    let out = std.Vec.zeroed_u8(WINDOW)
-    let plain = std.num.min<u64>(c.plain.len, WINDOW)
-    let units = std.num.min<u64>(c.marked.len / 2, WINDOW - plain)
-    let old = WINDOW - plain - units
-    let _ = std.slice.copy_bytes(mut out[0..old], c.before[WINDOW - old..WINDOW])
-    replace(c.marked.data, c.marked.len - 2 * units, meanings(c.before), mut out[old..old + units])
-    let _ = std.slice.copy_bytes(mut out[old + units..WINDOW], c.plain.data[c.plain.len - plain..c.plain.len])
-    out
-}
-
-/// Replace the marks, and work out the checksum of the whole output.
-pub fn Chunk.resolve(mut c: Chunk) {
-    let n = c.marked.len / 2
-    c.resolved.reserve(n)
-    c.resolved.len = n
-    replace(c.marked.data, 0, meanings(c.before), mut c.resolved.data[0..n])
-    c.crc = bgzip.gzip.joined_crc(std.hash.crc32(c.resolved.all()), c.plain_crc, c.plain.len)
 }

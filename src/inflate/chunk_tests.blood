@@ -20,7 +20,8 @@ priv fn deflated(data: [u8], level: u64, job: u64) -> Vec<u8> {
 /// how many bytes of it were.
 priv fn explored(input: [u8], data: [u8], share: u64) -> u64 {
     let d = Decoder.new()
-    let c = Chunk.new()
+    let c = Chunk.new(share)
+    let player = Decoder.new()
     let found: u64 = 0
     // Where each block starts, in bits of `input` and bytes of `data`.
     let bits: Vec<u64> = []
@@ -50,23 +51,26 @@ priv fn explored(input: [u8], data: [u8], share: u64) -> u64 {
         c.to = to - start
         c.base = start
         c.final = end == input.len()
-        d.explore(mut c, 1 << 24)
+        d.explore(mut c)
         if c.found is .Some((first, last)) {
             let i = std.slice.partition_point(bits.view_of(), |b| b < start * 8 + first)
             assert bits[i] == start * 8 + first
             let place = bytes[i]
             if place >= WINDOW {
-                c.before = data[place - WINDOW..place].to_vec()
-                let next = c.history()
-                c.resolve()
-                assert c.start() == data[place..place + c.start().len()]
-                let rest = place + c.start().len()
-                assert c.rest() == data[rest..place + c.size()]
-                assert next == data[place + c.size() - WINDOW..place + c.size()].to_vec()
-                assert c.crc == std.hash.crc32(data[place..place + c.size()])
+                // Give the player what comes before.
+                let _ = std.slice.copy_bytes(mut player.out[0][0..WINDOW], data[place - WINDOW..place])
+                player.pos = WINDOW
+                let size: u64 = 0
+                loop {
+                    let all = player.play(mut c)
+                    let made = player.fresh()
+                    assert made == data[place + size..place + size + made.len()]
+                    size += made.len()
+                    if all { break }
+                }
                 let k = std.slice.partition_point(bits.view_of(), |b| b < start * 8 + last)
-                assert bits[k] == start * 8 + last && bytes[k] == place + c.size()
-                found += c.size()
+                assert bits[k] == start * 8 + last && bytes[k] == place + size
+                found += size
             }
         }
         from = to
@@ -83,13 +87,5 @@ test "pieces of a stream decode without what comes before" {
     for level in [1u64, 4, 6, 9] {
         assert explored(deflated(text, level, 1 << 20), text, 100_000) > text.len() / 2
         assert explored(deflated(mixed, level, 300_001), mixed, 60_000) > mixed.len() / 2
-    }
-}
-
-test "checksums of joined pieces" {
-    let data = std.rand.stream_bytes(3, 100_000)
-    let all = std.hash.crc32(data)
-    for at in [0u64, 1, 7, 4_096, 65_537, 99_999, 100_000] {
-        assert bgzip.gzip.joined_crc(std.hash.crc32(data[0..at]), std.hash.crc32(data[at..100_000]), 100_000 - at) == all
     }
 }

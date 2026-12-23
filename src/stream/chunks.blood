@@ -1,9 +1,9 @@
 /// Decoding one gzip member on several threads.
 ///
-/// Workers explore chunks of the input, see `bgzip.inflate.Chunk`. This thread goes along the
-/// stream block by block. Where a chunk's output starts right where it has got to, it takes that
-/// and goes on after it. Whatever no chunk covers, it decodes itself, so a wrong guess costs time
-/// but never changes the output, and errors come up where they do on one thread.
+/// Workers turn chunks of the input into lists of steps, see `bgzip.inflate.Chunk`. This thread goes
+/// along the stream block by block. Where a chunk's list starts right where it has got to, it plays
+/// that and goes on after it. Whatever no chunk covers, it decodes itself, so a wrong guess costs
+/// time but never changes the output, and errors come up where they do on one thread.
 namespace bgzip.stream
 
 /// Input a member must have used before threads are worth starting, and more that must be there.
@@ -18,8 +18,6 @@ priv const MOST_CHUNK: u64 = 1 << 20
 /// chunk when it ran short, and a block may go on after it.
 priv const LEAD: u64 = 2_048
 priv const PAST: u64 = 1 << 17
-/// Output after which a chunk stops, so that memory stays bounded.
-priv const MOST_OUT: u64 = 1 << 24
 /// So many chunks in a row without use are enough.
 priv const MOST_MISSES: u64 = 12
 
@@ -49,7 +47,7 @@ priv fn explore(todo: std.sync.Channel<bgzip.inflate.Chunk>, done: std.sync.Chan
     let d = bgzip.inflate.Decoder.new()
     loop {
         let c = try { todo.recv()? } catch { _ => return }
-        if c.before.len() == 0 { d.explore(mut c, MOST_OUT) } else { c.resolve() }
+        d.explore(mut c)
         let _ = done.send(move c)
     }
 }
@@ -63,30 +61,24 @@ priv struct Dealer {
     lead: Vec<u8>
     /// Whether the last chunk was dealt.
     finished: bool
-    /// How many were dealt, and how many of them aren't `spare` again.
+    /// How many were dealt, and how many of them were taken back in their turn.
     dealt: u64
-    flying: u64
+    taken: u64
     spare: Vec<bgzip.inflate.Chunk>
-    /// Buffers for `Chunk.data`.
-    buffers: Vec<Vec<u8>>
     /// Chunks that are back, each at its index modulo `most`.
     explored: Vec<Option<bgzip.inflate.Chunk>>
-    resolved: Vec<Option<bgzip.inflate.Chunk>>
-    /// The indices of those taken but not written yet.
-    taken: Vec<u64>
 }
 
 /// Deal the next chunk, unless reading its input would hold up output that others may wait for.
 priv fn Dealer.deal(mut s: Dealer, mut input: Input, todo: std.sync.Channel<bgzip.inflate.Chunk>) -> bool needs { std.os.Libc } fails { Fault } {
-    // One that's still to be written has its place among `resolved`, and there are only so many.
-    let oldest = if s.taken.len() > 0 { s.taken[0] } else { s.dealt }
-    if s.finished || s.flying == s.most || s.dealt - oldest >= s.most { return false }
-    while input.ready() < s.share + PAST && !input.ended && (input.waiting() || (input.ready() == 0 && s.flying == 0)) { input.more()? }
-    if !input.ended && (input.ready() == 0 || (input.ready() < s.share && s.flying > 0)) { return false }
-    let c = if s.spare.len() > 0 { s.spare.pop() ?? bgzip.inflate.Chunk.new() } else { bgzip.inflate.Chunk.new() }
+    let flying = s.dealt - s.taken
+    if s.finished || flying == s.most { return false }
+    while input.ready() < s.share + PAST && !input.ended && (input.waiting() || (input.ready() == 0 && flying == 0)) { input.more()? }
+    if !input.ended && (input.ready() == 0 || (input.ready() < s.share && flying > 0)) { return false }
+    let c = if s.spare.len() > 0 { s.spare.pop() ?? bgzip.inflate.Chunk.new(s.share) } else { bgzip.inflate.Chunk.new(s.share) }
     let own = std.num.min<u64>(input.ready(), s.share)
     let len = std.num.min<u64>(input.ready(), own + PAST)
-    if c.data.len() == 0 { c.data = if s.buffers.len() > 0 { s.buffers.pop() ?? [] } else { std.Vec.zeroed_u8(LEAD + s.share + PAST) } }
+    if c.data.len() == 0 { c.data = std.Vec.zeroed_u8(LEAD + s.share + PAST) }
     let _ = std.slice.copy_bytes(mut c.data[0..LEAD], s.lead)
     let _ = std.slice.copy_bytes(mut c.data[LEAD..LEAD + len], input.buf[input.at..input.at + len])
     let _ = std.slice.copy_bytes(mut s.lead[0..LEAD], c.data[own..own + LEAD])
@@ -96,44 +88,32 @@ priv fn Dealer.deal(mut s: Dealer, mut input: Input, todo: std.sync.Channel<bgzi
     c.len = LEAD + len
     c.base = s.at - LEAD
     c.final = input.ended && len == input.ready()
-    c.before = []
     s.finished = c.final && own == len
     s.at += own
     input.at += own
     s.dealt += 1
-    s.flying += 1
     let _ = todo.send(move c)
     true
 }
 
-/// Wait for a chunk to come back.
-priv fn Dealer.wait(mut s: Dealer, done: std.sync.Channel<bgzip.inflate.Chunk>) {
-    let c = try { done.recv()? } catch { _ => return }
-    let slot = c.index % s.most
-    if c.before.len() == 0 { s.explored[slot] = .Some(move c) } else { s.resolved[slot] = .Some(move c) }
+/// Take back the next chunk in turn.
+priv fn Dealer.take(mut s: Dealer, done: std.sync.Channel<bgzip.inflate.Chunk>) -> bgzip.inflate.Chunk {
+    loop {
+        if std.Option.take(mut s.explored[s.taken % s.most]) is .Some(c) {
+            s.taken += 1
+            return c
+        }
+        let c = try { done.recv()? } catch { _ => continue }
+        let slot = c.index % s.most
+        s.explored[slot] = .Some(move c)
+    }
 }
 
-/// Write the chunks that were taken, those that are ready or `all` of them.
-priv fn Dealer.write(
-    mut s: Dealer, all: bool, mut got: Plain, mut output: Output, done: std.sync.Channel<bgzip.inflate.Chunk>,
-) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
-    let n: u64 = 0
-    while n < s.taken.len() {
-        if std.Option.take(mut s.resolved[s.taken[n] % s.most]) is .Some(c) {
-            got.crc = bgzip.gzip.joined_crc(got.crc, c.crc, c.size())
-            got.size += c.size()
-            output.write(c.start())?
-            output.write(c.rest())?
-            s.spare.push(move c)
-            s.flying -= 1
-            n += 1
-        } else if all {
-            s.wait(done)
-        } else {
-            break
-        }
-    }
-    s.taken = s.taken.view_of()[n..s.taken.len()].to_vec()
+/// Write what the decoder just made.
+priv fn put(d: bgzip.inflate.Decoder, mut got: Plain, mut output: Output) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    got.crc = std.hash.crc32_from(got.crc, d.fresh())
+    got.size += d.fresh().len()
+    output.write(d.fresh())?
 }
 
 priv fn follow(
@@ -141,83 +121,57 @@ priv fn follow(
     todo: std.sync.Channel<bgzip.inflate.Chunk>, done: std.sync.Channel<bgzip.inflate.Chunk>,
 ) -> bool needs { std.os.Libc, std.sys.Signals } fails { Fault } {
     input.enlarge(share + PAST)
-    let s = Dealer {
-        most, share, at: LEAD, lead: std.Vec.zeroed_u8(LEAD), finished: false, dealt: 0, flying: 0, spare: [], buffers: [], explored: [], resolved: [], taken: [],
-    }
-    for _ in 0..most {
-        s.explored.push(.None)
-        s.resolved.push(.None)
-    }
+    let s = Dealer { most, share, at: LEAD, lead: std.Vec.zeroed_u8(LEAD), finished: false, dealt: 0, taken: 0, spare: [], explored: [] }
+    for _ in 0..most { s.explored.push(.None) }
     // Where in the whole input the decoder is, and whether that's between two blocks.
     let here = s.at
     let between = false
-    let turn: u64 = 0
     let misses: u64 = 0
     loop {
-        // In this order, so that there is something to wait for if no chunk is there.
-        s.write(false, mut got, mut output, done)?
         while s.deal(mut input, todo)? {}
-        let .Some(c) = std.Option.take(mut s.explored[turn % most]) else { s.wait(done); continue }
-        turn += 1
+        let c = s.take(done)
         let at = here - c.base
         let ended = false
         let took = false
-        // The chunk itself goes away to be resolved, but its input may still be needed.
-        let data = std.mem.take(mut c.data)
-        let (to, len, base, final) = (c.to, c.len, c.base, c.final)
-        let chunk: Option<bgzip.inflate.Chunk> = .Some(move c)
-        while d.used(at) < to * 8 || final {
-            let stop = if final { 1u64 << 62 } else { to * 8 }
-            if chunk is .Some(c) && c.found is .Some((first, last)) {
+        while d.used(at) < c.to * 8 || c.final {
+            let stop = if c.final { 1u64 << 62 } else { c.to * 8 }
+            if c.found is .Some((first, last)) && !took {
                 if between && first == d.used(at) {
-                    let .Some(c) = std.Option.take(mut chunk) else { continue }
-                    c.before = d.history().to_vec()
-                    d.go_on(data, mut at, last, c.history())
-                    s.taken.push(c.index)
+                    while !d.play(mut c) { put(d, mut got, mut output)? }
+                    put(d, mut got, mut output)?
+                    d.jump(c.data, mut at, last)
                     took = true
-                    let _ = todo.send(move c)
                     continue
                 }
                 if first > d.used(at) { stop = first }
             }
-            s.write(true, mut got, mut output, done)?
-            let status = try { d.run(data.view_of()[0..len], mut at, final, stop)? } catch {
+            let status = try { d.run(c.data.view_of()[0..c.len], mut at, c.final, stop)? } catch {
                 e => {
                     output.write(d.fresh())?
                     fail .Inflate { error: e }
                 }
             }
-            got.crc = std.hash.crc32_from(got.crc, d.fresh())
-            got.size += d.fresh().len()
-            output.write(d.fresh())?
+            put(d, mut got, mut output)?
             between = status is .Between
             if status is .Done { ended = true }
             if status is .Done || status is .NeedInput { break }
         }
-        here = base + at
-        if std.Option.take(mut chunk) is .Some(c) {
-            s.spare.push(move c)
-            s.flying -= 1
-        }
+        here = c.base + at
         misses = if took { 0 } else { misses + 1 }
         if ended || misses == MOST_MISSES {
-            s.write(true, mut got, mut output, done)?
             // Everything after `here` goes back to where it came from.
+            // That can be before this chunk's share.
             let rest: Vec<u8> = []
-            if at < to { rest = data.view_of()[at..to].to_vec() }
-            while turn < s.dealt {
-                if std.Option.take(mut s.explored[turn % most]) is .Some(c) {
-                    let from = std.num.max<u64>(c.base + c.from, here) - c.base
-                    if from < c.to { rest.append_copy(c.data.view_of()[from..c.to].to_vec()) }
-                    turn += 1
-                } else {
-                    s.wait(done)
-                }
+            loop {
+                if at < c.to { rest.append_copy(c.data.view_of()[at..c.to].to_vec()) }
+                if s.taken == s.dealt { break }
+                c = s.take(done)
+                at = std.num.max<u64>(c.base + c.from, here) - c.base
             }
             if here > s.at { input.at += here - s.at }
             input.put_back(rest)
             return ended
         }
-        s.buffers.push(move data)
+        s.spare.push(move c)
     }
 }
