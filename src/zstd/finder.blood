@@ -488,7 +488,6 @@ priv fn row_search(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, lane
     // is the longer one, and of the same length the nearer one.
     let none = best << 32 | 0xffff_ffff
     let found = none
-    let bytes = std.simd.u8x16.load(data, at)
     let tries = 1u64 << f.params.search_log
     while mask != 0 && tries > 0 {
         let slot = newest + mask.trailing_zeros()
@@ -501,15 +500,10 @@ priv fn row_search(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, lane
         // 0 is `at` itself, which wraps to more than any window.
         if distance - 1 >= window { break }
         let old = at - distance
-        // Most differ within sixteen bytes, but where is hard to predict, so don't branch on that.
-        let same: u32 = (std.simd.u8x16.load(data, old) == bytes).bitmask()
-        let n = (same + 1).trailing_zeros().to_u64()
-        if n == 16 {
-            let tail = at + std.num.max<u64>(found >> 32, 15) - 3
-            if tail + 4 > end { break }
-            if !same4(data, tail, tail - distance) { continue }
-            n = match_length(data, at, distance, 16, end)
-        }
+        let tail = at + (found >> 32) - 3
+        if tail + 4 > end { break }
+        if !same4(data, tail, tail - distance) { continue }
+        let n = match_length(data, at, distance, 0, end)
         found = std.num.max<u64>(found, n << 32 | old)
     }
     if f.next == at {
