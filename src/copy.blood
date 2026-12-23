@@ -31,16 +31,17 @@ pub const SLACK: u64 = 32
 @overflow(wrap)
 pub fn matched(mut out: [u8], pos: u64, distance: u64, length: u64) {
     let end = pos + length
-    if out.len() < SLACK { return }
-    if end > out.len() - SLACK { return }
-    if pos > end { return }
-    if distance > pos { return }
-    let to = pos
+    let len = out.len()
+    if len < SLACK { return }
+    let last = len - SLACK
+    if end > last || pos > end || distance > pos { return }
     if distance >= 32 {
-        loop {
+        // Nearly every match fits one vector. Apart from the loop, its copy needs no checks.
+        std.simd.u8x32.store(std.simd.u8x32.load(out, pos - distance), mut out, pos)
+        let to = pos + 32
+        while to < end {
             std.simd.u8x32.store(std.simd.u8x32.load(out, to - distance), mut out, to)
             to += 32
-            if to >= end { break }
         }
         return
     }
