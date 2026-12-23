@@ -69,6 +69,22 @@ pub fn Reps.new() -> Reps { Reps { a: 1, b: 4, c: 8 } }
 @overflow(wrap)
 priv fn top_bits(word: u64, used: u64, n: u64) -> u64 { ((word << (used & 63)) >> 1) >> ((63 - n) & 63) }
 
+/// The number of sequences, at the start of their section `src[at..end]`. Moves `at` past it.
+@overflow(wrap)
+priv fn read_count(src: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    if at >= end { fail .Truncated }
+    let n = src[at].to_u64()
+    at += 1
+    if n < 128 { return n }
+    if at + 2 > end { fail .Truncated }
+    if n < 255 {
+        at += 1
+        return ((n - 128) << 8) + src[at - 1].to_u64()
+    }
+    at += 2
+    src[at - 2].to_u64() + (src[at - 1].to_u64() << 8) + 0x7F00
+}
+
 /// Decode the sequences in `src[start..end]` and run them: copy literals from `lits[0..count]` and
 /// matches from the output before `pos`. Output that didn't fit before `out[0]` ends at `wrapped`.
 /// Returns the new end of the output, at most `limit`. `start` is at least 8, and `lits` and
@@ -79,19 +95,7 @@ priv fn run_sequences(
     mut out: [u8], pos_in: u64, wrapped: u64, limit: u64,
 ) -> u64 fails { Error } {
     let at = start
-    if at >= end { fail .Truncated }
-    let nseq = src[at].to_u64()
-    at += 1
-    if nseq >= 128 {
-        if at + 2 > end { fail .Truncated }
-        if nseq < 255 {
-            nseq = ((nseq - 128) << 8) + src[at].to_u64()
-            at += 1
-        } else {
-            nseq = src[at].to_u64() + (src[at + 1].to_u64() << 8) + 0x7F00
-            at += 2
-        }
-    }
+    let nseq = read_count(src, mut at, end)?
     let pos = pos_in
     let used_lits: u64 = 0
     if nseq == 0 {

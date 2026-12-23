@@ -1,0 +1,106 @@
+/// Decoding one Zstandard frame on several threads. Workers turn blocks into literals and lists of
+/// copies. This thread hands out the blocks, makes the copies in order and passes the output on.
+namespace bgzip.stream
+
+/// With more workers than this, the thread that makes the copies is what everything waits for.
+priv const MOST_WORKERS: u64 = 6
+/// Below these sizes, starting threads takes longer than they save: of a frame's content if that's
+/// known, and otherwise of the input that's there already.
+priv const SPLIT_CONTENT: u64 = 1 << 20
+priv const SPLIT_INPUT: u64 = 1 << 15
+/// Room for the input of many blocks, so that reading doesn't hold up the workers.
+priv const SPLIT_IN_BUF: u64 = 1 << 20
+
+/// How many workers the frame that starts with `h` is worth.
+priv fn workers_for(h: bgzip.zstd.FrameHeader, input: Input, how: Reading) -> u64 {
+    if how.threads < 3 || how.dictionary is .Some(_) || h.window > bgzip.zstd.MOST_SPLIT { return 0 }
+    let large = if h.content_size is .Some(n) { n >= SPLIT_CONTENT } else { input.ready() >= SPLIT_INPUT }
+    if large { std.num.min<u64>(how.threads - 1, MOST_WORKERS) } else { 0 }
+}
+
+/// Decode the rest of a frame after its header `h`. `out` is a ring for its window.
+priv fn split_frame(
+    h: bgzip.zstd.FrameHeader, workers: u64, check: bool, mut input: Input, mut output: Output, mut out: Vec<u8>,
+) needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
+    let most = workers * 2 + 1
+    let todo: std.sync.Channel<bgzip.zstd.SplitBlock> = std.sync.Channel.new<bgzip.zstd.SplitBlock>(most)
+    let done: std.sync.Channel<bgzip.zstd.SplitBlock> = std.sync.Channel.new<bgzip.zstd.SplitBlock>(most)
+    let failed: Option<Fault> = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers { tasks.push(fork { split(todo, done) }) }
+        let failed: Option<Fault> = try {
+            join(h, most, check, mut input, mut output, mut out, todo, done)?
+            .None
+        } catch { e => .Some(e) }
+        todo.close()
+        for t in move tasks { let _ = std.tasks.Task.join(move t) }
+        failed
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+    if failed is .Some(e) { fail e }
+}
+
+priv fn split(todo: std.sync.Channel<bgzip.zstd.SplitBlock>, done: std.sync.Channel<bgzip.zstd.SplitBlock>) {
+    let splitter = bgzip.zstd.Splitter.new()
+    loop {
+        let b = try { todo.recv()? } catch { _ => return }
+        splitter.start(mut b)
+        let _ = done.send(move b)
+    }
+}
+
+/// Keep up to `most` blocks going around.
+priv fn join(
+    h: bgzip.zstd.FrameHeader, most: u64, check: bool, mut input: Input, mut output: Output, mut out: Vec<u8>,
+    todo: std.sync.Channel<bgzip.zstd.SplitBlock>, done: std.sync.Channel<bgzip.zstd.SplitBlock>,
+) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    input.enlarge(SPLIT_IN_BUF)
+    let scout = bgzip.zstd.Scout.new(h.window)
+    let joiner = bgzip.zstd.Joiner.new()
+    let hash = std.hash.Xxh64.new(0)
+    let spare: Vec<bgzip.zstd.SplitBlock> = []
+    let waiting: Vec<Option<bgzip.zstd.SplitBlock>> = []
+    for _ in 0..most { waiting.push(.None) }
+    let flying: u64 = 0
+    let next: u64 = 0
+    let made: u64 = 0
+    let pos: u64 = 0
+    let wrapped: u64 = 0
+    while flying > 0 || !scout.ended {
+        while flying < most && !scout.ended {
+            let b = if spare.len() > 0 { spare.pop() ?? bgzip.zstd.SplitBlock.new() } else { bgzip.zstd.SplitBlock.new() }
+            if scout.read(input.buf.view_of()[0..input.len], mut input.at, mut b) {
+                let _ = todo.send(move b)
+                flying += 1
+                continue
+            }
+            spare.push(move b)
+            if input.ended && flying == 0 { fail .Truncated }
+            // Whoever writes the input may be waiting for our output, so that goes first.
+            if flying > 0 && (input.ended || !input.waiting()) { break }
+            input.more()?
+        }
+        let b = try { done.recv()? } catch { _ => return }
+        let slot = b.index % most
+        waiting[slot] = .Some(move b)
+        while std.Option.take(mut waiting[next % most]) is .Some(ready) {
+            if out.len() - pos < bgzip.zstd.OUT_ROOM { wrapped = pos; pos = 0 }
+            let from = pos
+            pos = try { joiner.finish(ready, mut out, pos, wrapped)? } catch { e => fail .Zstd { error: e } }
+            if h.checksum && check { hash.update(out.view_of()[from..pos]) }
+            made += pos - from
+            output.write(out.view_of()[from..pos])?
+            spare.push(move ready)
+            next += 1
+            flying -= 1
+        }
+    }
+    if h.content_size is .Some(n) && n != made { fail .Zstd { error: .Corrupt } }
+    if !h.checksum { return }
+    input.need(4)?
+    if input.ready() < 4 { fail .Truncated }
+    let sum = std.bytes.load_u32_le(input.buf, input.at).to_u64()
+    input.at += 4
+    if check && (hash.finish() & 0xffff_ffff) != sum { fail .Zstd { error: .BadChecksum } }
+}

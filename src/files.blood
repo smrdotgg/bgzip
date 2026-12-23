@@ -402,8 +402,8 @@ priv fn Opened.stored_name(o: Opened) -> Option<Vec<u8>> {
     if base.len() == 0 || dots { .None } else { .Some(base) }
 }
 
-priv fn Run.reading(r: Run, threaded: bool) -> bgzip.stream.Reading {
-    bgzip.stream.Reading { zstd: !r.a.strict, max_window: 1u64 << r.a.window_log, threaded }
+priv fn Run.reading(r: Run, threads: u64) -> bgzip.stream.Reading {
+    bgzip.stream.Reading { zstd: !r.a.strict, max_window: 1u64 << r.a.window_log, threads }
 }
 
 /// Whether data that isn't compressed is passed on, as `zcat -f` does.
@@ -413,7 +413,7 @@ priv fn Run.shows_any(r: Run, from_fd: i32) -> bool { r.a.force && (r.a.to_stdou
 priv fn Run.open_input(mut r: Run, fd: i32, from: Origin) -> Opened needs { std.sys.Host, std.os.Libc } fails { Problem } {
     if r.a.mode is .Compress { return Opened { input: bgzip.stream.Input.new(fd, 0) } }
     let input = bgzip.stream.Input.for_decompress(fd)
-    let s = try { bgzip.stream.start(mut input, r.reading(false))? } catch {
+    let s = try { bgzip.stream.start(mut input, r.reading(1))? } catch {
         e => {
             if r.shows_any(fd) && (e is .Unknown || (e is .Truncated && input.total == 0)) { return Opened { input, passes_any: true, plain: true } }
             fail r.fault(e, from.name, [])
@@ -464,8 +464,8 @@ priv fn Run.transfer(
         return Sizes { packed: output.total, plain: output.total }
     }
     // Starting a thread isn't worth it for a small file.
-    let threaded = threads > 1 && (from.size ?? std.u64.MAX) >= SMALL_FILE
-    let end = try { bgzip.stream.decompress(mut opened.input, mut output, r.reading(threaded))? } catch {
+    if (from.size ?? std.u64.MAX) < SMALL_FILE { threads = 1 }
+    let end = try { bgzip.stream.decompress(mut opened.input, mut output, r.reading(threads))? } catch {
         e => fail r.fault(e, from.name, to_name)
     }
     if end.garbage && opened.passes_any {

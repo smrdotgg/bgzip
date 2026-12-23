@@ -2,7 +2,8 @@
 """Time whole commands on one file: commands.py [--rounds N] [--also NAME=PATH]... FILE.
 
 Every tool reads FILE and writes to a file in memory. Tools take turns within each round, so a slow
-spell on a shared machine hits all of them; the best round counts. For decompression all tools read
+spell on a shared machine hits all of them; the best round counts. What takes longer than SLOW seconds
+only runs once. For decompression all tools read
 the same file, made by GNU gzip or zstd, and what they write is compared with FILE. What they compress
 is uncompressed once and compared too. Prints Markdown tables and writes the numbers to commands.json.
 BGZIP and ZSTD name the programs to use; `--also` adds another build of bgzip. The programs that
@@ -20,6 +21,7 @@ import time
 OURS = [("bgzip", os.environ.get("BGZIP", "build/bgzip"))]
 ZSTD = os.environ.get("ZSTD", "bench/rivals/zstd")
 TOOLS = "bench/tools"
+SLOW = 8
 GZIP_LEVELS = (1, 6, 9)
 ZSTD_LEVELS = (1, 3, 9)
 
@@ -108,6 +110,8 @@ def main():
         for _ in range(rounds):
             for *key, command in compressors():
                 key = ("pack", *key)
+                if seconds.get(key, 0) > SLOW:
+                    continue
                 seconds[key] = min(run(command, source, packed), seconds.get(key, 1e9))
                 if key not in sizes:
                     run(["gzip", "-dc"] if key[1] == "gzip" else [ZSTD, "-qdc"], packed, out)

@@ -72,6 +72,20 @@ pub fn Input.need(mut i: Input, want: u64) needs { std.os.Libc } fails { Fault }
     }
 }
 
+/// Make room for `capacity` unread bytes.
+pub fn Input.enlarge(mut i: Input, capacity: u64) {
+    if i.buf.len() < capacity { i.buf.resize_u8(capacity, 0) }
+}
+
+/// Read once, if there's room.
+pub fn Input.more(mut i: Input) needs { std.os.Libc } fails { Fault } { i.need(i.len - i.at + 1)? }
+
+/// Whether reading would return at once.
+pub fn Input.waiting(i: Input) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(i.fd, std.os.POLLIN)
+    try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? > 0 } catch { _ => false }
+}
+
 /// How many bytes are there to be read right now.
 pub fn Input.ready(i: Input) -> u64 { i.len - i.at }
 

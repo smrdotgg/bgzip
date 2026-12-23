@@ -146,3 +146,65 @@ test "damaged frames fail or decode to something, and never trap" {
         }
     }
 }
+
+/// Decode with `Scout`, `Splitter` and `Joiner`, giving blocks to two splitters in turn.
+priv fn unpack_split(input: [u8], most: u64) -> Vec<u8> fails { Error } {
+    let .Frame(h) = parse_frame(input)? else { fail .Truncated }
+    let scout = Scout.new(h.window)
+    let splitters = [Splitter.new(), Splitter.new()]
+    let joiner = Joiner.new()
+    let ring = std.Vec.zeroed_u8(ring_size(h.window))
+    let out: Vec<u8> = []
+    let b = SplitBlock.new()
+    let at = h.len
+    let pos: u64 = 0
+    let wrapped: u64 = 0
+    while !scout.ended {
+        if !scout.read(input, mut at, mut b) { fail .Truncated }
+        splitters[(b.index / 2) % 2].start(mut b)
+        if ring.len() - pos < OUT_ROOM { wrapped = pos; pos = 0 }
+        let from = pos
+        pos = joiner.finish(b, mut ring, pos, wrapped)?
+        out.append_copy(ring.view_of()[from..pos].to_vec())
+        if out.len() > most { fail .Corrupt }
+    }
+    if h.checksum {
+        let hash = std.hash.Xxh64.new(0)
+        hash.update(out)
+        if input.len() - at < 4 { fail .Truncated }
+        if (hash.finish() & 0xffff_ffff) != std.bytes.load_u32_le(input, at).to_u64() { fail .BadChecksum }
+    }
+    if h.content_size is .Some(n) && n != out.len() { fail .Corrupt }
+    out
+}
+
+test "blocks decoded in halves give the same" {
+    let text = bgzip.samples.text(4, 900_000)
+    let mixed = bgzip.samples.sparse(8, 300_000)
+    mixed.append_copy(text.clone())
+    mixed.append_copy(std.Vec.filled<u8>(300_000, 7))
+    mixed.append_copy(std.rand.stream_bytes(1, 200_000))
+    for level in 1..MAX_LEVEL + 1 {
+        assert unpack_split(pack(mixed, level, 1 << 20), mixed.len())? == mixed
+        assert unpack_split(pack(text, level, 140_001), text.len())? == text
+    }
+    for size in [0u64, 1, 9, 300, 5_000, 131_072] {
+        let data = bgzip.samples.text(size, size)
+        assert unpack_split(pack(data, 3, 1 << 20), size)? == data
+    }
+}
+
+test "damage is noticed in halves as it is in one go" {
+    let data = bgzip.samples.text(5, 200_000)
+    let rng = std.rand.seeded(7)
+    for level in [1u64, 3, 7] {
+        let good = pack(data, level, 1 << 20)
+        for _ in 0..800 {
+            let bad = good.clone()
+            for _ in 0..1 + rng.below(3) { bad[rng.below(bad.len())] = rng.next().to_u8() }
+            let whole = try { unpack(bad, 1 << 20)? } catch { _ => [] }
+            let halves = try { unpack_split(bad, 1 << 20)? } catch { _ => [] }
+            assert whole == halves
+        }
+    }
+}

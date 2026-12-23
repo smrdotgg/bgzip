@@ -21,8 +21,8 @@ pub struct Reading {
     pub max_window: u64 = 134_217_728
     /// Whether to verify a Zstandard frame's checksum.
     pub check: bool = true
-    /// Whether another thread does the writing.
-    pub threaded: bool = false
+    /// How many threads to use. With more than one, one of them does the writing.
+    pub threads: u64 = 1
     /// What Zstandard frames start from.
     pub dictionary: Option<view bgzip.zstd.Dictionary> = .None
 }
@@ -107,7 +107,7 @@ pub fn decompress(
     mut input: Input, mut output: Output, how: Reading,
 ) -> End needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     let .Some(sink) = output.sink else { return decode(mut input, mut output, how)? }
-    if !how.threaded { return decode(mut input, mut output, how)? }
+    if how.threads < 2 { return decode(mut input, mut output, how)? }
     let full: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
     let spare: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
     for _ in 0..PIECES { let _ = spare.send(Piece { data: [], len: 0 }) }
@@ -134,7 +134,7 @@ pub fn decompress(
     match result { .Ok(end) => end, .Err(e) => fail e }
 }
 
-priv fn decode(mut input: Input, mut output: Output, how: Reading) -> End needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+priv fn decode(mut input: Input, mut output: Output, how: Reading) -> End needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     let kind = start(mut input, how)?.kind
     let gunzip: Vec<bgzip.inflate.Decoder> = []
     let unzstd: Vec<bgzip.zstd.Decoder> = []
@@ -271,7 +271,7 @@ pub fn skip_blocks(mut input: Input, checksum: bool) -> Blocks needs { std.os.Li
 
 priv fn zstd_frame(
     mut d: bgzip.zstd.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>, how: Reading,
-) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+) needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     let pos: u64 = 0
     loop {
         let start = try { bgzip.zstd.parse_frame(input.buf.view_of()[input.at..input.len])? } catch {
@@ -282,6 +282,11 @@ priv fn zstd_frame(
                 input.at += h.len
                 if h.dictionary != 0 && !(how.dictionary is .Some(d) && d.id == h.dictionary) { fail .Zstd { error: .NeedsDictionary } }
                 if h.window > how.max_window && (h.content_size ?? std.u64.MAX) > bgzip.zstd.MAX_BLOCK { fail .Zstd { error: .WindowTooLarge { size: h.window } } }
+                let workers = workers_for(h, input, how)
+                if workers > 0 {
+                    if out.len() < bgzip.zstd.ring_size(h.window) { out = std.Vec.zeroed_u8(bgzip.zstd.ring_size(h.window)) }
+                    return split_frame(h, workers, how.check, mut input, mut output, mut out)?
+                }
                 d.start(h, how.check, how.dictionary)
                 if how.dictionary is .Some(from) { pos = from.content.len() }
                 let size = pos + bgzip.zstd.ring_size(h.window)

@@ -481,7 +481,8 @@ priv fn Run.transfer(mut r: Run, s: Source, t: Target) -> (u64, u64) needs { bgz
     }
     let input = bgzip.stream.Input.for_decompress(s.fd)
     let how = bgzip.stream.Reading {
-        old: false, padded: false, max_window: r.a.memory, check: r.a.check, dictionary: r.dictionary, threaded: threads > 1 && (size ?? std.u64.MAX) >= bgzip.files.SMALL_FILE,
+        old: false, padded: false, max_window: r.a.memory, check: r.a.check, dictionary: r.dictionary,
+        threads: if (size ?? std.u64.MAX) < bgzip.files.SMALL_FILE { 1 } else { threads },
     }
     // Data in other formats is passed on when asked to, or with `-f` to standard output.
     let passes = r.a.mode is .Decompress && (r.a.pass_through ?? (r.a.force && t.fd == .Some(1)))
