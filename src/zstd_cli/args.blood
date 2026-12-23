@@ -1,0 +1,336 @@
+/// The command line of zstd: its options, its defaults and its messages, for when bgzip is
+/// started under one of its names.
+namespace bgzip.zstd_cli
+
+@derive(Copy, Eq)
+pub enum Mode { Compress, Decompress, Test, List, Bench, Version, ShortHelp, Help }
+
+/// The version whose behaviour this follows.
+pub const LIKE: str = "1.5.5"
+
+pub struct Args {
+    pub mode: Mode = .Compress
+    pub format: bgzip.stream.Format = .Gzip
+    /// Negative levels are the fast ones.
+    pub level: i64 = 3
+    /// The highest level allowed.
+    pub top: i64 = TOP_LEVEL
+    /// Where `-o` says to write everything.
+    pub output: Option<Vec<u8>> = .None
+    pub to_stdout: bool = false
+    /// Whether `-c` was given, and so standard output may be a terminal.
+    pub asked_stdout: bool = false
+    pub force: bool = false
+    pub follow: bool = false
+    pub pass_through: Option<bool> = .None
+    pub remove: bool = false
+    /// 0 says nothing, 1 only errors, 2 is usual, and more tells more.
+    pub loud: i64 = 2
+    /// 0 is for all processors.
+    pub threads: u64 = 0
+    pub check: bool = true
+    pub content_size: bool = true
+    pub stream_size: Option<u64> = .None
+    /// The window to use at most, in bytes.
+    pub memory: u64 = 134_217_728
+    pub window_log: Option<u64> = .None
+    pub rsyncable: bool = false
+    pub sparse: Option<bool> = .None
+    pub dictionary: Option<Vec<u8>> = .None
+    pub recursive: bool = false
+    pub flat: Option<Vec<u8>> = .None
+    pub mirror: Option<Vec<u8>> = .None
+    pub exclude_compressed: bool = false
+    /// Files that list more files.
+    pub lists: Vec<Vec<u8>> = []
+    /// Paths in order. An empty one stands for standard input.
+    pub files: Vec<Vec<u8>> = []
+    /// The highest level for `-b`, and its shortest time in seconds.
+    pub bench_to: Option<i64> = .None
+    pub seconds: u64 = 3
+}
+
+/// Something wrong with the command line. No message means that the usage says it best.
+pub struct Usage { pub message: str = "", pub status: u8 = 1 }
+
+pub const TOP_LEVEL: i64 = 19
+pub const TOP_ULTRA: i64 = 22
+
+/// What each name zstd goes by starts with.
+pub fn Args.named(name: str) -> Args {
+    let a = Args { format: .Zstd }
+    if name == "unzstd" { a.mode = .Decompress }
+    if name == "zstdcat" {
+        a.mode = .Decompress
+        a.to_stdout = true
+        a.follow = true
+        a.pass_through = .Some(true)
+        a.loud = 1
+    }
+    a
+}
+
+pub fn Args.read(mut a: Args, words: Vec<Vec<u8>>) fails { Usage } {
+    let ultra = false
+    let i: u64 = 0
+    let only_files = false
+    let level: Option<i64> = .None
+    while i < words.len() {
+        let word = words[i].view_of()
+        i += 1
+        if only_files || word.len() == 0 || word[0] != '-' { a.files.push(word.to_vec()); continue }
+        if word.len() == 1 { a.files.push([]); continue }
+        if word[1] == '-' {
+            if word.len() == 2 { only_files = true; continue }
+            let eq = word.find_byte(0, word.len(), '=')
+            let name = bgzip.cli.text(word[2..eq])
+            let value: Option<Vec<u8>> = if eq < word.len() { .Some(word[eq + 1..word.len()].to_vec()) } else { .None }
+            if takes_value(name) && value is .None {
+                if i == words.len() { fail Usage { message: "error: missing command argument " } }
+                if words[i].len() > 0 && words[i][0] == '-' {
+                    fail Usage { message: "error: command cannot be separated from its argument by another command " }
+                }
+                value = .Some(words[i].clone())
+                i += 1
+            }
+            match name {
+                "ultra" => { ultra = true }
+                "fast" => {
+                    let n = if value is .Some(v) { size_of(v)? } else { 1 }
+                    if n == 0 { fail Usage {} }
+                    level = .Some(0 - std.num.min<u64>(n, 131_072).to_i64())
+                }
+                _ => { a.long(name, value)? }
+            }
+            continue
+        }
+        let at: u64 = 1
+        while at < word.len() {
+            let c = word[at]
+            if c >= '0' && c <= '9' { level = .Some(number(word, mut at)?.to_i64()); continue }
+            at += 1
+            if c == 'o' || c == 'D' {
+                // Unlike for other programs, the value has to be a word of its own.
+                if i == words.len() { fail Usage { message: "error: missing command argument " } }
+                if at < word.len() { fail Usage {} }
+                let value = words[i].clone()
+                i += 1
+                if value.len() > 0 && value[0] == '-' {
+                    fail Usage { message: "error: command cannot be separated from its argument by another command " }
+                }
+                if c == 'o' { a.output = .Some(value); a.to_stdout = false } else { a.dictionary = .Some(value) }
+                break
+            }
+            a.short(c, word, mut at)?
+        }
+    }
+    if ultra { a.top = TOP_ULTRA }
+    if level is .Some(n) { a.set_level(n) }
+}
+
+/// Take `n` as the level. Whether it goes that far is for `run` to say.
+pub fn Args.set_level(mut a: Args, n: i64) { a.level = if n == 0 { 3 } else { n } }
+
+priv fn takes_value(name: str) -> bool {
+    for n in ["filelist", "output-dir-flat", "output-dir-mirror", "threads", "memlimit", "memory", "memlimit-decompress",
+        "block-size", "maxdict", "dictID", "stream-size", "target-compressed-block-size", "size-hint", "trace", "patch-from"] {
+        if n == name { return true }
+    }
+    false
+}
+
+/// The number at `word[at..]`, with K, M or G after it perhaps. Moves `at` past it.
+priv fn number(word: [u8], mut at: u64) -> u64 fails { Usage } {
+    let n: u64 = 0
+    while at < word.len() && word[at] >= '0' && word[at] <= '9' {
+        n = n * 10 + (word[at] - '0').to_u64()
+        at += 1
+        if n >= (1u64 << 40) { fail Usage { message: "error: numeric value overflows 32-bit unsigned int " } }
+    }
+    if at < word.len() && (word[at] == 'K' || word[at] == 'M' || word[at] == 'G') {
+        n <<= match word[at] { 'K' => 10, 'M' => 20, _ => 30 }
+        at += 1
+        if at < word.len() && word[at] == 'i' { at += 1 }
+        if at < word.len() && word[at] == 'B' { at += 1 }
+    }
+    n
+}
+
+/// `value` as a number and nothing else.
+priv fn size_of(value: [u8]) -> u64 fails { Usage } {
+    let at: u64 = 0
+    let n = number(value, mut at)?
+    if at < value.len() || at == 0 {
+        fail Usage { message: "error: only numeric values with optional suffixes K, KB, KiB, M, MB, MiB are allowed " }
+    }
+    n
+}
+
+priv fn Args.set_memory(mut a: Args, bytes: u64) fails { Usage } {
+    if bytes == 0 { return }
+    if bytes < 1_024 { fail Usage { message: "zstd: error 11 : Parameter is out of bound ", status: 11 } }
+    a.memory = bytes
+}
+
+priv fn Args.short(mut a: Args, c: u8, word: [u8], mut at: u64) fails { Usage } {
+    match c {
+        'V' => { a.mode = .Version }
+        'H' => { a.mode = .Help }
+        'h' => { a.mode = .ShortHelp }
+        'z' => { a.mode = .Compress }
+        'd' => { if !(a.mode is .Bench) { a.mode = .Decompress } }
+        'c' => { a.to_stdout = true; a.asked_stdout = true; a.output = .None }
+        'f' => { a.force = true; a.follow = true }
+        'v' => { a.loud += 1 }
+        'q' => { a.loud -= 1 }
+        'k' => { a.remove = false }
+        'C' => { a.check = true }
+        't' => { a.mode = .Test }
+        'l' => { a.mode = .List }
+        'r' => { a.recursive = true }
+        'M' => { a.set_memory(number(word, mut at)?)? }
+        'T' => { a.threads = number(word, mut at)? }
+        'b' => {
+            a.mode = .Bench
+            if at < word.len() && word[at] >= '0' && word[at] <= '9' { a.level = number(word, mut at)?.to_i64() }
+        }
+        'e' => { a.bench_to = .Some(number(word, mut at)?.to_i64()) }
+        'i' => { a.seconds = number(word, mut at)? }
+        // Tuning whose effect is our own business.
+        'B' | 's' | 'p' => { let _ = number(word, mut at)? }
+        'S' | 'n' => {}
+        _ => { fail Usage {} }
+    }
+}
+
+/// What `letter` options do under their long names, and those without a short one.
+priv fn Args.long(mut a: Args, name: str, value: Option<Vec<u8>>) fails { Usage } {
+    let given = value ?? []
+    let none: u64 = 0
+    if !takes_value(name) && value is .Some(_) {
+        match name {
+            "long" | "format" | "auto-threads" | "zstd" | "adapt" | "priority" => {}
+            "train-cover" | "train-fastcover" | "train-legacy" => {}
+            _ => { fail Usage {} }
+        }
+    }
+    match name {
+        "compress" => { a.short('z', [], mut none)? }
+        "decompress" | "uncompress" => { a.short('d', [], mut none)? }
+        "force" => { a.short('f', [], mut none)? }
+        "version" => { a.mode = .Version }
+        "help" => { a.mode = .Help }
+        "verbose" => { a.loud += 1 }
+        "quiet" => { a.loud -= 1 }
+        "stdout" => { a.short('c', [], mut none)? }
+        "keep" => { a.remove = false }
+        "rm" => { a.remove = true }
+        "test" => { a.mode = .Test }
+        "list" => { a.mode = .List }
+        "check" => { a.check = true }
+        "no-check" => { a.check = false }
+        "content-size" => { a.content_size = true }
+        "no-content-size" => { a.content_size = false }
+        "sparse" => { a.sparse = .Some(true) }
+        "no-sparse" => { a.sparse = .Some(false) }
+        "pass-through" => { a.pass_through = .Some(true) }
+        "no-pass-through" => { a.pass_through = .Some(false) }
+        "rsyncable" => { a.rsyncable = true }
+        "exclude-compressed" => { a.exclude_compressed = true }
+        "single-thread" => { a.threads = 1 }
+        "threads" => { a.threads = size_of(given)? }
+        "memory" | "memlimit" | "memlimit-decompress" => { a.set_memory(size_of(given)?)? }
+        "stream-size" => { a.stream_size = .Some(size_of(given)?) }
+        "filelist" => { a.lists.push(given.clone()) }
+        "output-dir-flat" => { a.flat = .Some(given.clone()) }
+        "output-dir-mirror" => { a.mirror = .Some(given.clone()) }
+        "long" => {
+            let n = if value is .Some(v) { size_of(v)? } else { 27 }
+            if n < 10 || n > 31 { fail Usage { message: "zstd: error 11 : Parameter is out of bound ", status: 11 } }
+            a.window_log = .Some(n)
+            if n > 27 { a.memory = std.num.max<u64>(a.memory, 1u64 << n) }
+        }
+        "format" => {
+            match bgzip.cli.text(given) {
+                "zstd" => { a.format = .Zstd }
+                "gzip" => { a.format = .Gzip }
+                "xz" | "lzma" | "lz4" => {
+                    fail Usage { message: "zstd: --format=${bgzip.cli.text(given)} isn't supported by bgzip " }
+                }
+                _ => { fail Usage {} }
+            }
+        }
+        // How it works inside, or how it looks on a terminal. None of these change what comes out.
+        "progress" | "no-progress" | "asyncio" | "no-asyncio" | "adapt" | "priority" | "auto-threads" | "zstd"
+        | "row-match-finder" | "no-row-match-finder" | "compress-literals" | "no-compress-literals" | "mmap-dict"
+        | "no-dictID" | "block-size" | "size-hint" | "target-compressed-block-size" | "show-default-cparams" => {}
+        "train" | "train-cover" | "train-fastcover" | "train-legacy" | "maxdict" | "dictID" => {
+            fail Usage { message: "zstd: training dictionaries isn't supported by bgzip " }
+        }
+        "patch-from" => { fail Usage { message: "zstd: --patch-from isn't supported by bgzip " } }
+        "trace" => { fail Usage { message: "zstd: --trace isn't supported by bgzip " } }
+        _ => { fail Usage {} }
+    }
+}
+
+pub fn banner() -> str {
+    "*** bgzip ${bgzip.cli.VERSION}, a Zstandard CLI (64-bit) that works like v$LIKE ***"
+}
+
+pub fn help(full: bool) -> str {
+    let text = "Compress or uncompress files in the Zstandard format. Without a FILE, or for -, use standard input.
+
+Usage: zstd [OPTION]... [FILE | -]... [-o OUTPUT]
+
+Options:
+  -1 ... -19              the level: faster, or smaller (default 3)
+  -o OUTPUT               write everything to OUTPUT
+  -d, --decompress        uncompress
+  -k, --keep              keep the files (default)
+      --rm                remove the files once they're done
+  -f, --force             overwrite, follow links, use terminals, pass other data through
+  -D DICTIONARY           use a dictionary
+  -h, -H                  show this short help, or all of it
+  -V, --version           show the version
+"
+    if !full { return text }
+    "$text
+More options:
+  -c, --stdout            write to standard output
+  -t, --test              check compressed files
+  -l, --list              list compressed files
+  -v, --verbose           say more; may be repeated
+  -q, --quiet             say less; twice hides errors too
+  -r                      work on the files in directories
+      --filelist LIST     also take files from LIST, one per line
+      --output-dir-flat DIR, --output-dir-mirror DIR
+                          write to DIR, without or with the files' own directories
+      --exclude-compressed
+                          skip files whose names say they're compressed
+      --[no-]pass-through copy data in other formats as it is
+
+Compression:
+      --ultra             allow levels up to 22
+      --fast[=N]          faster than level 1, the more so the larger N
+      --long[=N]          use a window of 2^N bytes (default 27)
+  -T N, --threads=N       use N threads (default and 0: one per CPU); --single-thread is the same as -T1
+      --rsyncable         keep the output alike when the input changes a little
+      --[no-]check        end with a checksum (default)
+      --[no-]content-size store the size of the data (default)
+      --stream-size=N     the size of standard input
+      --format=FORMAT     zstd or gzip
+
+Uncompression:
+  -M N, --memory=N        allow windows of up to N bytes (default 128MB)
+      --no-check          don't verify checksums
+      --[no-]sparse       leave holes for zeros (default for files)
+
+Timing:
+  -b N, -e N              time levels from N (default 3) to N, in memory
+  -i N                    for at least N seconds each (default 3)
+
+Accepted without effect: --adapt, --[no-]asyncio, --[no-]progress, --auto-threads, --priority, --zstd, -B,
+--[no-]row-match-finder, --[no-]compress-literals, --size-hint, --target-compressed-block-size.
+Not supported: --train, --patch-from, --format=xz, lzma or lz4.
+"
+}

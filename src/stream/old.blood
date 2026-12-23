@@ -147,7 +147,8 @@ priv fn zip_member(
     end.kind = if deflated { .Zip } else { .Stored }
 }
 
-priv fn skip(mut input: Input, size: u64) needs { std.os.Libc } fails { Fault } {
+/// Pass over `size` bytes.
+pub fn skip(mut input: Input, size: u64) needs { std.os.Libc } fails { Fault } {
     let left = size
     while left > 0 {
         input.need(1)?

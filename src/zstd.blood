@@ -28,6 +28,8 @@ pub struct FrameHeader {
     pub window: u64
     pub content_size: Option<u64>
     pub checksum: bool
+    /// The dictionary the frame needs, or 0.
+    pub dictionary: u32
 }
 
 @derive(Copy)
@@ -64,7 +66,8 @@ pub fn parse_frame(input: [u8]) -> FrameStart fails { Error } {
         let base = 1u64 << (10 + (b >> 3))
         window = base + base / 8 * (b & 7)
     }
-    for i in 0..dict_len { if input[at + i] != 0 { fail .NeedsDictionary } }
+    let dictionary: u32 = 0
+    for i in 0..dict_len { dictionary |= input[at + i].to_u32() << (8 * i).to_u32() }
     at += dict_len
     let content_size: Option<u64> = match size_len {
         0 => .None,
@@ -74,7 +77,7 @@ pub fn parse_frame(input: [u8]) -> FrameStart fails { Error } {
         _ => .Some(std.bytes.load_u64_le(input, at)),
     }
     if single { window = content_size ?? 0 }
-    .Frame(FrameHeader { len, window, content_size, checksum: (desc & 4) != 0 })
+    .Frame(FrameHeader { len, window, content_size, checksum: (desc & 4) != 0, dictionary })
 }
 
 // Sequence codes: each stands for a base value plus some extra bits.

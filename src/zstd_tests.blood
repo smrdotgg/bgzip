@@ -26,7 +26,7 @@ priv fn pack(data: [u8], level: u64, job: u64) -> Vec<u8> {
 priv fn unpack(input: [u8], most: u64) -> Vec<u8> fails { Error } {
     let .Frame(h) = parse_frame(input)? else { fail .Truncated }
     let d = Decoder.new()
-    d.start(h)
+    d.start(h, true)
     let out = std.Vec.zeroed_u8(most + OUT_ROOM)
     let at = h.len
     let pos: u64 = 0
@@ -62,7 +62,7 @@ test "matches after long strides" {
 priv fn unpack_ring(input: [u8]) -> Vec<u8> fails { Error } {
     let .Frame(h) = parse_frame(input)? else { fail .Truncated }
     let d = Decoder.new()
-    d.start(h)
+    d.start(h, true)
     let ring = std.Vec.zeroed_u8(ring_size(h.window))
     let out: Vec<u8> = []
     let at = h.len

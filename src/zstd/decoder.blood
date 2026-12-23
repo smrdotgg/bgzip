@@ -29,6 +29,7 @@ pub struct Decoder {
     priv frame: FrameHeader
     priv hash: std.hash.Xxh64
     priv made: u64
+    priv check: bool
 }
 
 /// What one block leaves for the next, apart from the output.
@@ -48,13 +49,13 @@ pub fn Decoder.new() -> Decoder {
             huf: HufTable.new(), seq: SeqTables.new(), reps: Reps.new(),
             lits: std.Vec.zeroed_u8(MAX_BLOCK + bgzip.copy.SLACK),
         },
-        phase: .Finished, frame: FrameHeader { len: 0, window: 0, content_size: .None, checksum: false },
-        hash: std.hash.Xxh64.new(0), made: 0,
+        phase: .Finished, frame: FrameHeader { len: 0, window: 0, content_size: .None, checksum: false, dictionary: 0 },
+        hash: std.hash.Xxh64.new(0), made: 0, check: true,
     }
 }
 
-/// Get ready for the blocks after the frame header `h`.
-pub fn Decoder.start(mut d: Decoder, h: FrameHeader) {
+/// Get ready for the blocks after the frame header `h`. Without `check`, a checksum is passed over.
+pub fn Decoder.start(mut d: Decoder, h: FrameHeader, check: bool) {
     d.tables.huf.ready = false
     d.tables.seq.ll_log = UNSET
     d.tables.seq.of_log = UNSET
@@ -62,6 +63,7 @@ pub fn Decoder.start(mut d: Decoder, h: FrameHeader) {
     d.tables.reps = Reps.new()
     d.phase = .Blocks
     d.frame = h
+    d.check = check
     d.hash = std.hash.Xxh64.new(0)
     d.made = 0
 }
@@ -84,7 +86,7 @@ pub fn Decoder.run(
                 if input.len() - at < 4 { return .NeedInput }
                 let want = std.bytes.load_u32_le(input, at)
                 at += 4
-                if (d.hash.finish() & 0xffff_ffff) != want.to_u64() { fail .BadChecksum }
+                if d.check && (d.hash.finish() & 0xffff_ffff) != want.to_u64() { fail .BadChecksum }
                 d.phase = .Finished
             }
             .Blocks => {
@@ -114,7 +116,7 @@ pub fn Decoder.run(
                 }
                 at = from + body
                 d.made += pos - made
-                if d.frame.checksum { d.hash.update(out[made..pos]) }
+                if d.frame.checksum && d.check { d.hash.update(out[made..pos]) }
                 if (head & 1) == 1 {
                     if d.frame.content_size is .Some(n) && n != d.made { fail .Corrupt }
                     d.phase = if d.frame.checksum { .Checksum } else { .Finished }

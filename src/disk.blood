@@ -12,15 +12,18 @@ pub fn open(path: [u8], follow: bool) -> std.os.Fd needs { std.os.Libc } fails {
     std.os.open_bytes(path, std.os.O_RDONLY | (if follow { 0 } else { std.os.o_nofollow() }), 0)?
 }
 
-/// Create a file that mustn't exist yet. Until its metadata is set, only its owner can read it.
-pub fn create(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+/// Create a file that mustn't exist yet. A `secret` one can only be read by its owner, until it gets
+/// another file's metadata.
+pub fn create(path: [u8], secret: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, if secret { 0o600 } else { 0o666 })?
 }
 
 pub fn kind(st: std.sys.CStat) -> u32 { std.sys.stat_mode(st).to_u32() & 0o170_000 }
 pub const FILE: u32 = 0o100_000
 pub const DIR: u32 = 0o040_000
 pub const LINK: u32 = 0o120_000
+pub const PIPE: u32 = 0o010_000
+pub const BLOCKS: u32 = 0o060_000
 
 /// Give the file `fd` the permissions, times and owner that `st` describes, as far as we may.
 /// The owner comes last, so that a file given away already has the right permissions.
@@ -42,6 +45,20 @@ pub fn names(dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.os.Err
         found.push(buf.view_of()[e.name_off..e.name_off + e.name_len].to_vec())
     }
     found
+}
+
+/// The part of `path` after its last slash.
+pub fn base_name(path: [u8]) -> Vec<u8> {
+    let at = path.len()
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    path[at..path.len()].to_vec()
+}
+
+/// Make the directory `dir` and those it's in, as far as they're missing.
+pub fn make_dirs(dir: [u8]) needs { std.sys.Fs } {
+    for i in 1..dir.len() + 1 {
+        if i == dir.len() || dir[i] == '/' { let _ = try std.sys.Fs.create_dir_os(std.path.OsPath.from_bytes(dir[0..i])) }
+    }
 }
 
 /// Take over the signals that ask the process to stop, so that a file being written can be

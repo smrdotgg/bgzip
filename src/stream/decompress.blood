@@ -15,8 +15,10 @@ pub struct Reading {
     pub zstd: bool = true
     /// The formats gzip reads besides its own.
     pub old: bool = true
-    /// The largest window a Zstandard frame may need, as a power of two.
-    pub window_log: u64 = bgzip.zstd.DEFAULT_WINDOW_LOG
+    /// The largest window a Zstandard frame may need, in bytes.
+    pub max_window: u64 = 134_217_728
+    /// Whether to verify a Zstandard frame's checksum.
+    pub check: bool = true
     /// Whether another thread does the writing.
     pub threaded: bool = false
 }
@@ -140,7 +142,7 @@ priv fn decode(mut input: Input, mut output: Output, how: Reading) -> End needs 
             }
             .Zstd => {
                 if unzstd.len() == 0 { unzstd.push(bgzip.zstd.Decoder.new()) }
-                zstd_frame(mut unzstd[0], mut input, mut output, mut out, how.window_log)?
+                zstd_frame(mut unzstd[0], mut input, mut output, mut out, how)?
             }
         }
         // Tapes and some tools pad with zeros.
@@ -216,8 +218,38 @@ priv fn inflate(
     }
 }
 
+/// The next Zstandard frame's header, which is used up, or `.None` at the end.
+pub fn next_frame(mut input: Input) -> Option<bgzip.zstd.FrameStart> needs { std.os.Libc } fails { Fault } {
+    input.need(18)?
+    if input.at == input.len { return .None }
+    let start = try { bgzip.zstd.parse_frame(input.buf.view_of()[input.at..input.len])? } catch { e => fail .Zstd { error: e } }
+    match start {
+        .Frame(h) => { input.at += h.len }
+        .Skippable { len, .. } => { input.at += len }
+        .Short => {}
+    }
+    .Some(start)
+}
+
+/// Pass over the blocks of a frame. Returns its checksum if it has one.
+pub fn skip_blocks(mut input: Input, checksum: bool) -> Option<u32> needs { std.os.Libc } fails { Fault } {
+    loop {
+        input.need(3)?
+        if input.len - input.at < 3 { fail .Truncated }
+        let head = std.bytes.load_u16_le(input.buf, input.at).to_u64() | (input.buf[input.at + 2].to_u64() << 16)
+        input.at += 3
+        skip(mut input, if ((head >> 1) & 3) == 1 { 1 } else { head >> 3 })?
+        if (head & 1) == 1 { break }
+    }
+    if !checksum { return .None }
+    input.need(4)?
+    if input.len - input.at < 4 { fail .Truncated }
+    input.at += 4
+    .Some(std.bytes.load_u32_le(input.buf, input.at - 4))
+}
+
 priv fn zstd_frame(
-    mut d: bgzip.zstd.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>, window_log: u64,
+    mut d: bgzip.zstd.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>, how: Reading,
 ) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
     loop {
         let start = try { bgzip.zstd.parse_frame(input.buf.view_of()[input.at..input.len])? } catch {
@@ -226,8 +258,9 @@ priv fn zstd_frame(
         match start {
             .Frame(h) => {
                 input.at += h.len
-                if h.window > (1u64 << window_log) { fail .Zstd { error: .WindowTooLarge { size: h.window } } }
-                d.start(h)
+                if h.dictionary != 0 { fail .Zstd { error: .NeedsDictionary } }
+                if h.window > how.max_window { fail .Zstd { error: .WindowTooLarge { size: h.window } } }
+                d.start(h, how.check)
                 let size = bgzip.zstd.ring_size(h.window)
                 if out.len() < size { out = std.Vec.zeroed_u8(size) }
                 break

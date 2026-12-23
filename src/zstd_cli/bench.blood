@@ -1,0 +1,26 @@
+/// `zstd -b`: time levels in memory, on one thread.
+namespace bgzip.zstd_cli
+
+pub fn bench(a: Args) -> u8 needs { std.sys.Host } {
+    let data: Vec<u8> = []
+    for path in a.files {
+        let one = try { std.sys.Fs.read_os(std.path.OsPath.from_bytes(path))? } catch {
+            e => { tell(a, 1, around("zstd: can't stat ", path, " : ${e.kind.message()} -- ignored ")); return 1 }
+        }
+        data.append_copy(one)
+    }
+    if data.len() == 0 { note(a, 1, "zstd: nothing to time: -b needs a file "); return 1 }
+    let name = if a.files.len() == 1 { bgzip.disk.base_name(a.files[0]) } else { std.bytes.of_str(" ${a.files.len()} files") }
+    let last = if a.bench_to is .Some(n) && n > a.level { n } else { a.level }
+    for level in a.level..std.num.min<i64>(last, bgzip.zstd.MAX_LEVEL.to_i64()) + 1 {
+        let t = try { bgzip.bench.zstd(data, std.num.max<i64>(level, 1).to_u64())? } catch { _ => { note(a, 1, "zstd: the round trip failed "); return 1 } }
+        let line = std.bytes.Bytes.new()
+        line.push_str("${bgzip.terminal.right("$level", 2)}#")
+        line.push_bytes(name)
+        for _ in name.len()..std.num.max<u64>(name.len(), 18) { line.push_str(" ") }
+        let speeds = "${bgzip.terminal.right(bgzip.bench.mb_per_s(data.len(), t.pack), 6)} MB/s, ${bgzip.terminal.right(bgzip.bench.mb_per_s(data.len(), t.unpack), 6)} MB/s"
+        line.push_str(":${bgzip.terminal.right("${data.len()}", 10)} ->${bgzip.terminal.right("${t.size}", 10)} (x${bgzip.terminal.ratio(data.len(), t.size, 3)}), $speeds")
+        tell(a, 0, line)
+    }
+    0
+}
