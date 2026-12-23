@@ -1,7 +1,8 @@
 namespace bgzip
 
-pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error } {
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error, bgzip.zstd.Error } {
     let args = std.os.args()
+    if args.len() > 1 && args[1] == "unzstd" { unzstd(args[0], args.len() > 2)?; return }
     if args.len() > 1 && args[1] == "bench" { bgzip.bench.run(args)?; return }
     let input = std.sys.Fs.read(args[0])?
     if args.len() > 1 {
@@ -42,4 +43,43 @@ pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, 
         from = keep
     }
     std.sys.Stdio.eprintln("crc $crc want ${std.bytes.load_u32_le(input, at)}")
+}
+
+fn unzstd(path: str, write: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bgzip.zstd.Error } {
+    let input = std.sys.Fs.read(path)?
+    let d = bgzip.zstd.Decoder.new()
+    let out: Vec<u8> = std.Vec.new()
+    let at: u64 = 0
+    let t0 = std.perf.now_ns()
+    let total: u64 = 0
+    while at < input.len() {
+        match bgzip.zstd.parse_frame(input[at..input.len()])? {
+            .Short => { fail bgzip.zstd.Error.Truncated }
+            .Skippable { len, size } => { at += len + size }
+            .Frame(h) => {
+                at += h.len
+                d.start(h)
+                let need = h.window + 8 * bgzip.zstd.OUT_ROOM
+                if out.len() < need { out = std.Vec.zeroed_u8(need) }
+                let pos: u64 = 0
+                let from: u64 = 0
+                loop {
+                    let st = d.run(input, mut at, mut out, mut pos, 0)?
+                    total += pos - from
+                    if write { std.sys.Stdio.write_out(out[from..pos])? }
+                    match st {
+                        .Done => { break }
+                        .NeedInput => { fail bgzip.zstd.Error.Truncated }
+                        .NeedOutput => {
+                            let keep = std.num.min<u64>(pos, h.window)
+                            out.copy_within(0, pos - keep, keep)
+                            pos = keep
+                        }
+                    }
+                    from = pos
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("$total bytes ${total * 1000 / (std.perf.now_ns() - t0)} MB/s")
 }

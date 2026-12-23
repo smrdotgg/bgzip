@@ -27,8 +27,7 @@ pub const WINDOW: u64 = 32_768
 
 /// Free output `Decoder.run` wants before it enters the fast loop: two literals, then a wide
 /// copy. A call with less room than this still makes progress, one careful symbol at a time.
-pub const OUT_SLACK: u64 = COPY_ROOM + 2
-priv const COPY_ROOM: u64 = 544
+pub const OUT_SLACK: u64 = 2 + 511 + bgzip.copy.SLACK
 
 /// Unread input a caller should supply unless the input has ended. It covers the largest dynamic
 /// block header (under 570 bytes).
@@ -528,60 +527,13 @@ priv fn decode_fast(
         e = lit[buffer & LIT_MASK]
         if distance > pos - base { fail .Corrupt }
         if distance > pos { fail .Corrupt }
-        copy_wide(mut out, pos, distance, length)
+        bgzip.copy.matched(mut out, pos, distance, length)
         pos += length
     }
     at_io = at
     pos_io = pos
     bits_io = Bits { buffer, count }
     ended
-}
-
-/// Copy a match of at most 511 bytes when at least `COPY_ROOM` bytes follow `pos`. Writes whole
-/// vectors, so bytes past the match may be overwritten; they aren't output yet.
-@inline(always)
-@overflow(wrap)
-priv fn copy_wide(mut out: [u8], pos: u64, distance: u64, length: u64) {
-    if out.len() < COPY_ROOM || pos > out.len() - COPY_ROOM || distance > pos || length > 511 { return }
-    let end = pos + length
-    let to = pos
-    if distance >= 32 {
-        loop {
-            std.simd.u8x32.store(std.simd.u8x32.load(out, to - distance), mut out, to)
-            to += 32
-            if to >= end { break }
-        }
-        return
-    }
-    if distance == 1 {
-        let v = std.simd.u8x32.splat(out[pos - 1])
-        loop {
-            std.simd.u8x32.store(v, mut out, to)
-            to += 32
-            if to >= end { break }
-        }
-        return
-    }
-    copy_near(mut out, pos, distance, length)
-}
-
-/// A match that overlaps its own output at 2 to 31 bytes.
-@inline(never)
-@overflow(wrap)
-priv fn copy_near(mut out: [u8], pos: u64, distance: u64, length: u64) {
-    let end = pos + length
-    let to = pos
-    let gap = distance
-    // Lay down one period at a time, doubling the period, until a vector is safe to copy.
-    while gap < 16 && to < end {
-        std.simd.u8x16.store(std.simd.u8x16.load(out, to - gap), mut out, to)
-        to += gap
-        gap += gap
-    }
-    while to < end {
-        std.simd.u8x16.store(std.simd.u8x16.load(out, to - gap), mut out, to)
-        to += 16
-    }
 }
 
 /// One symbol at a time with every limit checked: the last bytes of a stream or a full buffer.
