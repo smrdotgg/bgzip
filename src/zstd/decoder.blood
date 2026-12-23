@@ -6,7 +6,7 @@ namespace bgzip.zstd
 pub enum Status {
     /// The next step isn't whole in `input`. It takes at most `MAX_INPUT` bytes.
     NeedInput
-    /// Less than `OUT_ROOM` is left in `out`.
+    /// Less than `OUT_ROOM` is left in `out`, or it's time for the pause the caller asked for.
     NeedOutput
     /// The frame has ended.
     Done
@@ -17,6 +17,9 @@ pub const MAX_INPUT: u64 = 3 + MAX_BLOCK
 
 /// Free output `Decoder.run` needs to decode a block.
 pub const OUT_ROOM: u64 = MAX_BLOCK + bgzip.copy.SLACK
+
+/// The output buffer a frame with this window needs.
+pub fn ring_size(window: u64) -> u64 { window + 2 * OUT_ROOM }
 
 priv enum Phase { Blocks, Checksum, Finished }
 
@@ -64,9 +67,15 @@ pub fn Decoder.start(mut d: Decoder, h: FrameHeader) {
 }
 
 /// Decode blocks from `input[at..]` to `out[pos..]`, moving both along, until something runs out.
-/// `out[base..pos]` holds what the frame made so far, or at least the last `window` bytes of it.
+///
+/// `out` is a ring. Start a frame with `pos` and `wrapped` at 0. When less than `OUT_ROOM` is left
+/// at the end of `out`, set `wrapped` to `pos`, set `pos` to 0 and carry on: matches then find
+/// older output just before `wrapped`. `out` needs `ring_size(window)` bytes for that.
+///
+/// It also stops at the first block that ends at `pause` or later, so that a caller can use the
+/// output while it's still in cache.
 pub fn Decoder.run(
-    mut d: Decoder, input: [u8], mut at: u64, mut out: [u8], mut pos: u64, base: u64,
+    mut d: Decoder, input: [u8], mut at: u64, mut out: [u8], mut pos: u64, wrapped: u64, pause: u64,
 ) -> Status fails { Error } {
     loop {
         match d.phase {
@@ -87,7 +96,7 @@ pub fn Decoder.run(
                 if kind == 3 || size > block_max { fail .Corrupt }
                 let body = if kind == 1 { 1 } else { size }
                 if input.len() - at - 3 < body { return .NeedInput }
-                if out.len() - pos < OUT_ROOM { return .NeedOutput }
+                if pos >= pause || out.len() - pos < OUT_ROOM { return .NeedOutput }
                 let from = at + 3
                 let made = pos
                 match kind {
@@ -100,7 +109,7 @@ pub fn Decoder.run(
                         pos += size
                     }
                     _ => {
-                        pos = d.tables.block(input, from, from + size, block_max, mut out, pos, base)?
+                        pos = d.tables.block(input, from, from + size, block_max, mut out, pos, wrapped)?
                     }
                 }
                 at = from + body
@@ -117,17 +126,17 @@ pub fn Decoder.run(
 
 /// Decode the compressed block `input[from..to]`. Returns the new end of the output.
 priv fn Tables.block(
-    mut t: Tables, input: [u8], from: u64, to: u64, block_max: u64, mut out: [u8], pos: u64, base: u64,
+    mut t: Tables, input: [u8], from: u64, to: u64, block_max: u64, mut out: [u8], pos: u64, wrapped: u64,
 ) -> u64 fails { Error } {
     if from < HEADROOM {
         let spare = std.Vec.zeroed_u8(HEADROOM + (to - from))
         let room = spare.view_of_mut()
         let _ = std.slice.copy_bytes(mut room[HEADROOM..HEADROOM + (to - from)], input[from..to])
-        return t.block(spare.view_of(), HEADROOM, HEADROOM + (to - from), block_max, mut out, pos, base)?
+        return t.block(spare.view_of(), HEADROOM, HEADROOM + (to - from), block_max, mut out, pos, wrapped)?
     }
     let (len, count) = read_literals(input[from..to], block_max, mut t.huf, mut t.lits.view_of_mut())?
     run_sequences(
-        input, from + len, to, mut t.seq, mut t.reps, t.lits.view_of(), count, mut out, pos, base,
+        input, from + len, to, mut t.seq, mut t.reps, t.lits.view_of(), count, mut out, pos, wrapped,
         pos + block_max,
     )?
 }

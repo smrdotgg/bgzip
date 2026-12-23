@@ -63,6 +63,9 @@ pub fn Params.fit(p: Params, size: u64) -> Params {
     out
 }
 
+/// How much of the window before a job is worth entering again, as a right shift of its size.
+pub fn Params.overlap_shift(p: Params) -> u64 { if p.lazy == 2 { 2 } else { 3 } }
+
 pub struct Encoder {
     priv params: Params
     priv finder: Finder

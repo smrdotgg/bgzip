@@ -1,0 +1,168 @@
+/// Decompressing: any number of gzip members and Zstandard frames, one after another.
+namespace bgzip.stream
+
+/// Buffer sizes. Each output buffer is written out as it fills, so it should fit a core's cache.
+priv const IN_BUF: u64 = 262_144
+priv const GZIP_OUT: u64 = 262_144
+priv const ZSTD_OUT: u64 = 262_144
+
+/// An input buffer large enough for `decompress`.
+pub fn Input.for_decompress(fd: i32) -> Input { Input.new(fd, IN_BUF) }
+
+/// How a stream ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    Clean
+    /// Something that is neither format follows the data. It was ignored, as gzip does.
+    TrailingGarbage
+}
+
+/// The format of the data at the start of `input`, if it's one we know.
+pub fn detect(mut input: Input) -> Option<Format> needs { std.os.Libc } fails { Fault } {
+    input.need(4)?
+    let data = input.buf.view_of()[input.at..input.len]
+    if data.len() >= 2 && data[0] == bgzip.gzip.MAGIC_0 && data[1] == bgzip.gzip.MAGIC_1 { return .Some(.Gzip) }
+    if data.len() < 4 { return .None }
+    let word = std.bytes.load_u32_le(data, 0)
+    if word == bgzip.zstd.MAGIC || (word & 0xffff_fff0) == bgzip.zstd.SKIPPABLE { return .Some(.Zstd) }
+    .None
+}
+
+pub fn decompress(
+    mut input: Input, mut output: Output, window_log: u64,
+) -> End needs { std.os.Libc } fails { Fault } {
+    let .Some(first) = detect(mut input)? else {
+        // A stream cut inside its first four bytes is short rather than foreign.
+        if input.ended && input.len == input.at { fail .Truncated }
+        fail .Unknown
+    }
+    let gunzip: Vec<bgzip.inflate.Decoder> = []
+    let unzstd: Vec<bgzip.zstd.Decoder> = []
+    let out: Vec<u8> = []
+    let format = first
+    loop {
+        match format {
+            .Gzip => {
+                if gunzip.len() == 0 { gunzip.push(bgzip.inflate.Decoder.new()) }
+                if out.len() < GZIP_OUT { out = std.Vec.zeroed_u8(GZIP_OUT) }
+                gzip_member(mut gunzip[0], mut input, mut output, mut out)?
+            }
+            .Zstd => {
+                if unzstd.len() == 0 { unzstd.push(bgzip.zstd.Decoder.new()) }
+                zstd_frame(mut unzstd[0], mut input, mut output, mut out, window_log)?
+            }
+        }
+        // Tapes and some tools pad with zeros.
+        loop {
+            input.need(1)?
+            while input.at < input.len && input.buf[input.at] == 0 { input.at += 1 }
+            if input.at < input.len || input.ended { break }
+        }
+        if input.at == input.len { return .Clean }
+        let .Some(next) = detect(mut input)? else { return .TrailingGarbage }
+        format = next
+    }
+}
+
+priv fn gzip_member(
+    mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>,
+) needs { std.os.Libc } fails { Fault } {
+    loop {
+        let header = try { bgzip.gzip.parse_header(input.buf.view_of()[input.at..input.len])? } catch {
+            e => fail .Gzip { error: e }
+        }
+        if header is .Some(h) {
+            input.at += h.len
+            break
+        }
+        let have = input.len - input.at
+        if input.ended || have == input.buf.len() { fail .Truncated }
+        input.need(have + 1)?
+    }
+    d.reset()
+    let crc: u32 = 0
+    let size: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let from = pos
+        let data = input.buf.view_of()[0..input.len]
+        let status = try { d.run(data, mut input.at, input.ended, mut out, mut pos, 0)? } catch {
+            e => fail .Inflate { error: e }
+        }
+        crc = std.hash.crc32_from(crc, out[from..pos])
+        size += pos - from
+        output.write(out[from..pos])?
+        match status {
+            .Done => { break }
+            .NeedInput => { input.need(input.len - input.at + 1)? }
+            .NeedOutput => {
+                let keep = std.num.min<u64>(pos, bgzip.inflate.WINDOW)
+                out.copy_within(0, pos - keep, keep)
+                pos = keep
+            }
+        }
+    }
+    input.need(8)?
+    if input.len - input.at < 8 { fail .Truncated }
+    let want = std.bytes.load_u32_le(input.buf, input.at)
+    let want_size = std.bytes.load_u32_le(input.buf, input.at + 4)
+    input.at += 8
+    if crc != want { fail .BadChecksum }
+    if (size & 0xffff_ffff) != want_size.to_u64() { fail .BadLength }
+}
+
+priv fn zstd_frame(
+    mut d: bgzip.zstd.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>, window_log: u64,
+) needs { std.os.Libc } fails { Fault } {
+    loop {
+        let start = try { bgzip.zstd.parse_frame(input.buf.view_of()[input.at..input.len])? } catch {
+            e => fail .Zstd { error: e }
+        }
+        match start {
+            .Frame(h) => {
+                input.at += h.len
+                if h.window > (1u64 << window_log) { fail .Zstd { error: .WindowTooLarge { size: h.window } } }
+                d.start(h)
+                let size = bgzip.zstd.ring_size(h.window)
+                if out.len() < size { out = std.Vec.zeroed_u8(size) }
+                break
+            }
+            .Skippable { len, size } => {
+                input.at += len
+                let left = size
+                while left > 0 {
+                    input.need(1)?
+                    let n = std.num.min<u64>(left, input.len - input.at)
+                    if n == 0 { fail .Truncated }
+                    input.at += n
+                    left -= n
+                }
+                return
+            }
+            .Short => {
+                if input.ended { fail .Truncated }
+                input.need(input.len - input.at + 1)?
+            }
+        }
+    }
+    let pos: u64 = 0
+    let wrapped: u64 = 0
+    loop {
+        let from = pos
+        let data = input.buf.view_of()[0..input.len]
+        let status = try { d.run(data, mut input.at, mut out, mut pos, wrapped, from + ZSTD_OUT)? } catch {
+            e => fail .Zstd { error: e }
+        }
+        output.write(out[from..pos])?
+        match status {
+            .Done => { return }
+            .NeedInput => {
+                if input.ended { fail .Truncated }
+                input.need(input.len - input.at + 1)?
+            }
+            .NeedOutput => {
+                if out.len() - pos < bgzip.zstd.OUT_ROOM { wrapped = pos; pos = 0 }
+            }
+        }
+    }
+}

@@ -70,13 +70,13 @@ pub fn Reps.new() -> Reps { Reps { a: 1, b: 4, c: 8 } }
 priv fn top_bits(word: u64, used: u64, n: u64) -> u64 { ((word << (used & 63)) >> 1) >> ((63 - n) & 63) }
 
 /// Decode the sequences in `src[start..end]` and run them: copy literals from `lits[0..count]` and
-/// matches from the output before `pos`, back to `base` at the furthest. Returns the new end of
-/// the output, at most `limit`. `start` is at least 8, and `lits` and `out` have `copy.SLACK`
-/// spare bytes after `count` and `limit`.
+/// matches from the output before `pos`. Output that didn't fit before `out[0]` ends at `wrapped`.
+/// Returns the new end of the output, at most `limit`. `start` is at least 8, and `lits` and
+/// `out` have `copy.SLACK` spare bytes after `count` and `limit`.
 @overflow(wrap)
 priv fn run_sequences(
     src: [u8], start: u64, end: u64, mut tables: SeqTables, mut reps: Reps, lits: [u8], count: u64,
-    mut out: [u8], pos_in: u64, base: u64, limit: u64,
+    mut out: [u8], pos_in: u64, wrapped: u64, limit: u64,
 ) -> u64 fails { Error } {
     let at = start
     if at >= end { fail .Truncated }
@@ -105,7 +105,7 @@ priv fn run_sequences(
         at += read_table((modes >> 4) & 3, src[at..end], .Offset, mut tables.of, mut tables.of_log)?
         at += read_table((modes >> 2) & 3, src[at..end], .Match, mut tables.ml, mut tables.ml_log)?
         if at >= end { fail .Truncated }
-        let (to, taken) = execute(src, at, end, nseq, tables, mut reps, lits, count, mut out, pos, base, limit)?
+        let (to, taken) = execute(src, at, end, nseq, tables, mut reps, lits, count, mut out, pos, wrapped, limit)?
         pos = to
         used_lits = taken
     }
@@ -134,7 +134,7 @@ priv fn copy_literals(lits: [u8], from: u64, length: u64, mut out: [u8], pos: u6
 @overflow(wrap)
 priv fn execute(
     src: [u8], start: u64, end: u64, nseq: u64, tables: SeqTables, mut reps: Reps, lits: [u8], count: u64,
-    mut out: [u8], pos_in: u64, base: u64, limit: u64,
+    mut out: [u8], pos_in: u64, wrapped: u64, limit: u64,
 ) -> (u64, u64) fails { Error } {
     if start < 8 || end <= start || end > src.len() { fail .Corrupt }
     if tables.ll_log > 9 || tables.of_log > 9 || tables.ml_log > 9 { fail .Corrupt }
@@ -220,8 +220,11 @@ priv fn execute(
         copy_literals(lits, lit, ll, mut out, pos)
         lit += ll
         pos += ll
-        if offset > pos - base { fail .Corrupt }
-        bgzip.copy.matched(mut out, pos, offset, ml)
+        if offset > pos {
+            wrapped_match(mut out, pos, offset, ml, wrapped)?
+        } else {
+            bgzip.copy.matched(mut out, pos, offset, ml)
+        }
         pos += ml
         if left == 0 { break }
     }
@@ -231,4 +234,22 @@ priv fn execute(
     reps.b = rep1
     reps.c = rep2
     (pos, lit)
+}
+
+/// A match that starts before `out[0]`: in the older output that ends at `wrapped`.
+@inline(never)
+@overflow(wrap)
+priv fn wrapped_match(mut out: [u8], pos: u64, offset: u64, length: u64, wrapped: u64) fails { Error } {
+    let back = offset - pos
+    if back > wrapped { fail .Corrupt }
+    let from = wrapped - back
+    // Newer output, spare bytes included, must not have reached what the match needs.
+    if from < pos + length + bgzip.copy.SLACK { fail .Corrupt }
+    let n = std.num.min<u64>(length, back)
+    let i: u64 = 0
+    while i < n {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + i), mut out, pos + i)
+        i += 16
+    }
+    if n < length { bgzip.copy.matched(mut out, pos + n, offset, length - n) }
 }

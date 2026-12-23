@@ -1,6 +1,6 @@
-/// In-process timings, without file or process overhead: `bgzip FILE bench NAME...`, where a name
-/// is `d1` to `d9` for DEFLATE or `z1` to `z12` for Zstandard. Prints the name, the compressed
-/// size, and MB/s for compression and decompression, each the best of a few passes.
+/// `-b`: timings in memory, on one thread, without file or process overhead. Prints the format
+/// and level (`d6`, `z3`), the compressed size, and MB/s for compression and decompression, each
+/// the best of a few passes.
 namespace bgzip.bench
 
 priv const JOB: u64 = 1 << 20
@@ -10,13 +10,22 @@ priv fn mb_per_s(bytes: u64, ns: u64) -> str {
     "${tenths / 10}.${tenths % 10}"
 }
 
-pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bgzip.inflate.Error, bgzip.zstd.Error } {
-    let data = std.sys.Fs.read(args[0])?
-    for i in 2..args.len() {
-        let name = args[i]
-        let level = std.num.parse_u64(name[1..name.len()]) ?? 6
-        if name.starts_with("z") { zstd(data, name, level)? } else { deflate(data, name, level)? }
+pub fn run(a: bgzip.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    for path in a.files {
+        let result: Option<str> = try {
+            let data = std.sys.Fs.read_os(std.path.OsPath.from_bytes(path))?
+            match a.format {
+                .Gzip => { let n = a.level ?? bgzip.files.DEFAULT_GZIP_LEVEL; deflate(data, "d$n", n)? }
+                .Zstd => { let n = a.level ?? bgzip.files.DEFAULT_ZSTD_LEVEL; zstd(data, "z$n", n)? }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind.message()),
+            _ => .Some("the round trip failed"),
+        }
+        if result is .Some(why) { bgzip.files.complain(why); return 1 }
     }
+    0
 }
 
 priv fn deflate(data: [u8], name: str, level: u64) needs { std.sys.Stdio } fails { std.sys.IoError, bgzip.inflate.Error } {
@@ -80,17 +89,18 @@ priv fn zstd(data: [u8], name: str, level: u64) needs { std.sys.Stdio } fails { 
     }
     let .Frame(h) = bgzip.zstd.parse_frame(out)? else { return }
     let d = bgzip.zstd.Decoder.new()
-    let window = std.Vec.zeroed_u8(h.window + 4 * bgzip.zstd.OUT_ROOM)
+    let window = std.Vec.zeroed_u8(bgzip.zstd.ring_size(h.window))
     let unpack: u64 = std.u64.MAX
     for _ in 0..3u64 {
         let t = std.perf.now_ns()
         d.start(h)
         let at = h.len
         let pos: u64 = 0
+        let wrapped: u64 = 0
         // The frame's checksum stands in for comparing the bytes.
-        while d.run(out[0..size], mut at, mut window, mut pos, 0)? is .NeedOutput {
-            window.copy_within(0, pos - h.window, h.window)
-            pos = h.window
+        while d.run(out[0..size], mut at, mut window, mut pos, wrapped, std.u64.MAX)? is .NeedOutput {
+            wrapped = pos
+            pos = 0
         }
         unpack = std.num.min<u64>(unpack, std.perf.now_ns() - t)
     }

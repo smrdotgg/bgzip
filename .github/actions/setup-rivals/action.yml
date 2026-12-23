@@ -1,0 +1,16 @@
+name: Set up the reference tools
+description: gzip, pigz and zstd, and GNU file tools on macOS
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends pigz zstd
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install -q coreutils gzip pigz zstd bash grep
+        for p in coreutils grep; do echo "$(brew --prefix)/opt/$p/libexec/gnubin" >> "$GITHUB_PATH"; done
+        echo "$(brew --prefix)/opt/gzip/bin" >> "$GITHUB_PATH"

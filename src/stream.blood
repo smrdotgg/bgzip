@@ -1,0 +1,107 @@
+/// Whole streams of gzip or Zstandard data between two file descriptors, in bounded memory.
+namespace bgzip.stream
+
+@derive(Copy, Eq, Show)
+pub enum Format { Gzip, Zstd }
+
+@derive(Copy)
+pub enum Fault {
+    /// Neither gzip nor Zstandard data.
+    Unknown
+    /// The data ends too soon.
+    Truncated
+    /// A gzip member's bytes don't match its checksum.
+    BadChecksum
+    /// A gzip member's size isn't what its trailer says.
+    BadLength
+    /// The input grew or shrank while it was being compressed.
+    SizeChanged
+    Read { kind: std.sys.IoKind }
+    Write { kind: std.sys.IoKind }
+    Gzip { error: bgzip.gzip.Error }
+    Inflate { error: bgzip.inflate.Error }
+    Zstd { error: bgzip.zstd.Error }
+}
+
+/// Buffered bytes from a descriptor. `buf[at..len]` is unread.
+pub struct Input {
+    priv fd: i32
+    priv buf: Vec<u8>
+    priv at: u64
+    priv len: u64
+    /// Whether the descriptor has reported its end.
+    priv ended: bool
+    /// Bytes read from the descriptor so far.
+    pub total: u64
+}
+
+pub fn Input.new(fd: i32, capacity: u64) -> Input {
+    Input { fd, buf: std.Vec.zeroed_u8(capacity), at: 0, len: 0, ended: false, total: 0 }
+}
+
+/// Read into `into` once. Returns 0 at the end.
+priv fn read_once(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { Fault } {
+    loop {
+        let got = try { std.os.Libc.read(fd, mut into)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail .Read { kind: std.sys.io_of(code, "").kind }
+            }
+        }
+        return got.to_u64()
+    }
+}
+
+/// Make at least `want` unread bytes available, or all there are if the input ends first.
+pub fn Input.need(mut i: Input, want: u64) needs { std.os.Libc } fails { Fault } {
+    if i.len - i.at >= want || i.ended { return }
+    if i.at > 0 {
+        i.buf.copy_within(0, i.at, i.len - i.at)
+        i.len -= i.at
+        i.at = 0
+    }
+    while i.len < want && i.len < i.buf.len() && !i.ended {
+        let got = read_once(i.fd, mut i.buf[i.len..i.buf.len()])?
+        i.len += got
+        i.total += got
+        i.ended = got == 0
+    }
+}
+
+/// Fill `into` from the input, past the buffer where possible. Returns fewer bytes than asked
+/// for only at the end.
+pub fn Input.fill(mut i: Input, mut into: [u8]) -> u64 needs { std.os.Libc } fails { Fault } {
+    let room = into.len()
+    let n = std.num.min<u64>(i.len - i.at, room)
+    let _ = std.slice.copy_bytes(mut into[0..n], i.buf[i.at..i.at + n])
+    i.at += n
+    while n < room && !i.ended {
+        let got = read_once(i.fd, mut into[n..room])?
+        n += got
+        i.total += got
+        i.ended = got == 0
+    }
+    n
+}
+
+/// Where output goes. Without a descriptor it is only counted.
+pub struct Output {
+    priv fd: Option<i32>
+    pub total: u64
+}
+
+pub fn Output.new(fd: Option<i32>) -> Output { Output { fd, total: 0 } }
+
+pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc } fails { Fault } {
+    o.total += data.len()
+    let .Some(fd) = o.fd else { return }
+    let at: u64 = 0
+    while at < data.len() {
+        at += try { std.os.Libc.write(fd, data[at..data.len()])?.to_u64() } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail .Write { kind: std.sys.io_of(code, "").kind }
+            }
+        }
+    }
+}

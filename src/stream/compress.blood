@@ -1,0 +1,240 @@
+/// Compressing, on one thread or several.
+///
+/// The input is cut into jobs that are compressed independently, each with the end of the one
+/// before it as history. The cuts depend only on the level, so the output is the same for any
+/// number of threads.
+namespace bgzip.stream
+
+pub struct Options {
+    pub format: Format
+    pub level: u64
+    pub threads: u64
+    /// The input's size, when it's a regular file.
+    pub size: Option<u64> = .None
+    /// The file name and time a gzip header records.
+    pub name: Option<Vec<u8>> = .None
+    pub mtime: u32 = 0
+    /// Whether a Zstandard frame ends with a checksum.
+    pub checksum: bool = true
+}
+
+/// How a level cuts its input.
+@derive(Copy)
+priv struct Plan {
+    format: Format
+    level: u64
+    /// Bytes per job.
+    job: u64
+    /// Bytes of the previous job a job can refer to.
+    history: u64
+    params: bgzip.zstd.Params
+}
+
+priv const GZIP_JOB: u64 = 1 << 20
+priv const ZSTD_MIN_JOB: u64 = 1 << 20
+
+priv fn Plan.of(o: Options) -> Plan {
+    let params = bgzip.zstd.Params.for_level(o.level)
+    if o.size is .Some(n) { params = params.fit(n) }
+    match o.format {
+        .Gzip => Plan { format: .Gzip, level: o.level, job: GZIP_JOB, history: bgzip.deflate.WINDOW, params },
+        .Zstd => {
+            let window = 1u64 << params.window_log
+            Plan {
+                format: .Zstd, level: o.level, job: std.num.max<u64>(window * 4, ZSTD_MIN_JOB),
+                history: window >> params.overlap_shift(), params,
+            }
+        }
+    }
+}
+
+/// One piece of input on its way through. Jobs are reused, buffers and all.
+priv struct Job {
+    index: u64
+    /// History up to `start`, then input up to `end`.
+    data: Vec<u8>
+    start: u64
+    end: u64
+    last: bool
+    out: Vec<u8>
+    size: u64
+}
+
+priv fn new_job(plan: Plan) -> Job {
+    Job { index: 0, data: std.Vec.zeroed_u8(plan.history + plan.job), start: 0, end: 0, last: false, out: [], size: 0 }
+}
+
+/// The part of compression that has to happen in order: reading, checksums and headers.
+priv struct Feed {
+    history: Vec<u8>
+    next: u64
+    crc: u32
+    hash: std.hash.Xxh64
+    total: u64
+    ended: bool
+}
+
+/// Read the next job.
+priv fn Feed.fill(mut f: Feed, plan: Plan, checksum: bool, mut input: Input, mut job: Job) needs { std.os.Libc } fails { Fault } {
+    let kept = f.history.len()
+    let _ = std.slice.copy_bytes(mut job.data[0..kept], f.history)
+    let got = input.fill(mut job.data[kept..kept + plan.job])?
+    job.index = f.next
+    job.start = kept
+    job.end = kept + got
+    job.last = got < plan.job
+    let fresh = job.data.view_of()[kept..kept + got]
+    if plan.format is .Gzip {
+        f.crc = std.hash.crc32_from(f.crc, fresh)
+    } else if checksum {
+        f.hash.update(fresh)
+    }
+    f.next += 1
+    f.total += got
+    f.ended = job.last
+    if !job.last {
+        f.history.truncate(0)
+        f.history.append_copy(job.data.view_of()[job.end - plan.history..job.end].to_vec())
+    }
+}
+
+/// An encoder for either format: one of the two lists holds it.
+priv struct Coder { gzip: Vec<bgzip.deflate.Encoder>, zstd: Vec<bgzip.zstd.Encoder> }
+
+priv fn new_coder(plan: Plan) -> Coder {
+    match plan.format {
+        .Gzip => Coder { gzip: [bgzip.deflate.Encoder.new(plan.level)], zstd: [] },
+        .Zstd => Coder { gzip: [], zstd: [bgzip.zstd.Encoder.new(plan.params)] },
+    }
+}
+
+priv fn encode(mut c: Coder, mut job: Job) {
+    let n = job.end - job.start
+    let gzip = c.gzip.len() > 0
+    let need = if gzip { bgzip.deflate.bound(n) } else { bgzip.zstd.bound(n) }
+    if job.out.len() < need { job.out = std.Vec.zeroed_u8(need) }
+    job.size = if gzip {
+        c.gzip[0].compress(job.data, job.start, job.end, job.last, mut job.out)
+    } else {
+        c.zstd[0].compress(job.data, job.start, job.end, job.last, mut job.out)
+    }
+}
+
+pub fn compress(
+    mut input: Input, mut output: Output, options: Options,
+) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let plan = Plan.of(options)
+    let feed = Feed { history: [], next: 0, crc: 0, hash: std.hash.Xxh64.new(0), total: 0, ended: false }
+    let first = new_job(plan)
+    feed.fill(plan, options.checksum, mut input, mut first)?
+    let size = options.size
+    if feed.ended {
+        // It all fits one job, so its size is certain.
+        size = .Some(feed.total)
+        plan.params = plan.params.fit(feed.total)
+    }
+    write_header(options, plan, size, mut output)?
+    if feed.ended || options.threads < 2 {
+        let coder = new_coder(plan)
+        loop {
+            encode(mut coder, mut first)
+            output.write(first.out.view_of()[0..first.size])?
+            if feed.ended { break }
+            feed.fill(plan, options.checksum, mut input, mut first)?
+        }
+    } else {
+        in_parallel(plan, options, mut feed, move first, mut input, mut output)?
+    }
+    assert feed.ended
+    if size is .Some(n) && n != feed.total { fail Fault.SizeChanged }
+    match plan.format {
+        .Gzip => {
+            let tail = [0u8; 8]
+            std.bytes.store_u32_le_slice(mut tail, 0, feed.crc)
+            std.bytes.store_u32_le_slice(mut tail, 4, (feed.total & 0xffff_ffff).to_u32())
+            output.write(tail)?
+        }
+        .Zstd => {
+            if options.checksum {
+                let tail = [0u8; 4]
+                std.bytes.store_u32_le_slice(mut tail, 0, (feed.hash.finish() & 0xffff_ffff).to_u32())
+                output.write(tail)?
+            }
+        }
+    }
+}
+
+priv fn write_header(o: Options, plan: Plan, size: Option<u64>, mut output: Output) needs { std.os.Libc } fails { Fault } {
+    match plan.format {
+        .Gzip => output.write(bgzip.gzip.header(o.name, o.mtime, o.level))?,
+        .Zstd => {
+            let head = [0u8; 32]
+            let n = bgzip.zstd.write_frame_header(mut head, plan.params.window_log, size, o.checksum)
+            output.write(head[0..n])?
+        }
+    }
+}
+
+/// Workers compress jobs; this thread reads and writes them in order.
+priv fn in_parallel(
+    plan: Plan, o: Options, mut feed: Feed, move first: Job, mut input: Input, mut output: Output,
+) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    // Enough jobs that no worker waits for the slowest one to be written.
+    let most = o.threads * 2 + 1
+    let todo: std.sync.Channel<Job> = std.sync.Channel.new<Job>(most)
+    let done: std.sync.Channel<Job> = std.sync.Channel.new<Job>(most)
+    let failed: Option<Fault> = scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..o.threads { workers.push(fork { work(plan, todo, done) }) }
+        let failed: Option<Fault> = try {
+            pump(plan, o, most, mut feed, move first, mut input, mut output, todo, done)?
+            .None
+        } catch { e => .Some(e) }
+        todo.close()
+        for t in move workers { let _ = std.tasks.Task.join(move t) }
+        failed
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+    if failed is .Some(e) { fail e }
+}
+
+/// Keep `most` jobs going around: read into free ones, write finished ones in order.
+priv fn pump(
+    plan: Plan, o: Options, most: u64, mut feed: Feed, move first: Job, mut input: Input, mut output: Output,
+    todo: std.sync.Channel<Job>, done: std.sync.Channel<Job>,
+) needs { std.os.Libc } fails { Fault } {
+    let spare: Vec<Job> = []
+    let waiting: Vec<Option<Job>> = []
+    for _ in 0..most { waiting.push(.None) }
+    let flying: u64 = 1
+    let next: u64 = 0
+    let _ = todo.send(move first)
+    // Every job may be back while there's still input, so both have to run out.
+    while flying > 0 || !feed.ended {
+        while flying < most && !feed.ended {
+            let job = if spare.len() > 0 { spare.pop() ?? new_job(plan) } else { new_job(plan) }
+            feed.fill(plan, o.checksum, mut input, mut job)?
+            let _ = todo.send(move job)
+            flying += 1
+        }
+        let job = try { done.recv()? } catch { _ => return }
+        let slot = job.index % most
+        waiting[slot] = .Some(move job)
+        while std.Option.take(mut waiting[next % most]) is .Some(ready) {
+            output.write(ready.out.view_of()[0..ready.size])?
+            spare.push(move ready)
+            next += 1
+            flying -= 1
+        }
+    }
+}
+
+priv fn work(plan: Plan, todo: std.sync.Channel<Job>, done: std.sync.Channel<Job>) {
+    let coder = new_coder(plan)
+    loop {
+        let job = try { todo.recv()? } catch { _ => return }
+        encode(mut coder, mut job)
+        let _ = done.send(move job)
+    }
+}

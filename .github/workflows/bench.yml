@@ -4,7 +4,7 @@ on:
     inputs:
       names:
         description: Formats and levels
-        default: d1 d2 d6 d9 z1 z2 z3 z4 z5 z6 z9 z12
+        default: d1 d6 d9 z1 z3 z6 z9
       base:
         description: Also build and time this commit
         default: ""
@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        half: [d, z]
+        part: ['d.*', 'z[1-4]', 'z([5-9]|1.)']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -43,7 +43,7 @@ jobs:
       BASE: ${{ inputs.base }}
       FLAGS: ${{ inputs.flags }}
       ROUNDS: ${{ inputs.rounds }}
-      HALF: ${{ matrix.half }}
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,18 +68,18 @@ jobs:
           fi
       - name: Time
         run: |
-          names=$(printf '%s\n' $NAMES | grep "^$HALF" | xargs)
+          names=$(printf '%s\n' $NAMES | grep -xE "$PART" | xargs || true)
           [ -n "$names" ] || exit 0
           file=bench/corpus/silesia.tar
-          tools=("bgzip=build/bgzip $file bench")
-          [ -z "$BASE" ] || tools+=("base=build/base $file bench")
-          tools+=("C=bench/rivals/rivals $file")
+          tools=("bgzip=build/bgzip -b OPTIONS $file")
+          [ -z "$BASE" ] || tools+=("base=build/base -b OPTIONS $file")
+          tools+=("C=bench/rivals/rivals $file NAME")
           { echo "### $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
             python3 bench/bench.py --rounds "$ROUNDS" $names -- "${tools[@]}"; } | tee result.md
           cat result.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: bench-${{ matrix.os }}-${{ matrix.half }}
+          name: bench-${{ matrix.os }}-${{ strategy.job-index }}
           path: |
             result.md
             bench.json

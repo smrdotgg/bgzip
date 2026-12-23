@@ -3,8 +3,8 @@
 
 bench.py [--rounds N] FILE NAME... -- LABEL=COMMAND...
 
-NAME is a format and level, such as d6 or z3. Each COMMAND gets a name appended and prints
-"NAME SIZE PACK_MB_S UNPACK_MB_S". Tools take turns within each round, so a slow spell on a
+NAME is a format and level, such as d6 or z3. In each COMMAND, NAME stands for that name and
+OPTIONS for how bgzip spells it ("-6", "-z -3"). Commands print "NAME SIZE PACK_MB_S UNPACK_MB_S". Tools take turns within each round, so a slow spell on a
 shared machine hits all of them; the best round counts. Prints a Markdown table.
 """
 import json
@@ -26,7 +26,9 @@ def main():
     for _ in range(rounds):
         for name in names:
             for label, command in tools:
-                line = subprocess.run(command + [name], capture_output=True, text=True, check=True).stdout.split()
+                options = (["-z"] if name[0] == "z" else []) + ["-" + name[1:]]
+                words = [w for part in command for w in (options if part == "OPTIONS" else [name if part == "NAME" else part])]
+                line = subprocess.run(words, capture_output=True, text=True, check=True).stdout.split()
                 size, pack, unpack = int(line[1]), float(line[2]), float(line[3])
                 old = best.get((name, label), (size, 0, 0))
                 assert old[0] == size, f"{label} {name}: size changed between runs"

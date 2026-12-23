@@ -57,3 +57,18 @@ pub fn parse_header(input: [u8]) -> Option<Header> fails { Error } {
     }
     .Some(Header { len: at, mtime, name })
 }
+
+/// A member header with an optional name and time. `level` sets the hint for slow or fast levels.
+pub fn header(name: Option<Vec<u8>>, mtime: u32, level: u64) -> Vec<u8> {
+    let out: Vec<u8> = [MAGIC_0, MAGIC_1, 8, if name is .Some(_) { FLAG_NAME } else { 0 }]
+    for i in 0..4u32 { out.push(((mtime >> (8 * i)) & 255).to_u8()) }
+    out.push(if level >= 9 { 2 } else if level == 1 { 4 } else { 0 })
+    out.push(UNIX)
+    if name is .Some(n) {
+        for c in n { out.push(c) }
+        out.push(0)
+    }
+    out
+}
+
+priv const UNIX: u8 = 3

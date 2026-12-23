@@ -7,3 +7,4 @@
 *.profdata
 /bench.json
 /result.md
+/dist/

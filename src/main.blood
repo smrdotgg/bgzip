@@ -1,104 +1,22 @@
 namespace bgzip
 
-pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error, bgzip.zstd.Error } {
-    let args = std.os.args()
-    if args.len() > 2 && args[1] == "zstd" { zstd(args[0], std.num.parse_u64(args[2]) ?? 3, args.len() > 3)?; return }
-    if args.len() > 1 && args[1] == "unzstd" { unzstd(args[0], args.len() > 2)?; return }
-    if args.len() > 1 && args[1] == "bench" { bgzip.bench.run(args)?; return }
-    let input = std.sys.Fs.read(args[0])?
-    if args.len() > 1 {
-        let level = std.num.parse_u64(args[1]) ?? 6
-        let t0 = std.perf.now_ns()
-        let e = bgzip.deflate.Encoder.new(level)
-        let out = std.Vec.zeroed_u8(18 + bgzip.deflate.bound(input.len()))
-        let job: u64 = 1 << 20
-        let pos: u64 = 10
-        let at: u64 = 0
-        while at < input.len() {
-            let end = std.num.min(at + job, input.len())
-            pos += e.compress(input, at, end, end == input.len(), mut out[pos..out.len()])
-            at = end
-        }
-        let t1 = std.perf.now_ns()
-        out[0] = 0x1f; out[1] = 0x8b; out[2] = 8; out[9] = 3
-        std.bytes.store_u32_le(mut out.items, pos, std.hash.crc32(input))
-        std.bytes.store_u32_le(mut out.items, pos + 4, input.len().to_u32())
-        std.sys.Stdio.eprintln("L$level ${pos + 8} ${input.len() * 1000 / (t1 - t0)} MB/s")
-        if args.len() > 2 { std.sys.Stdio.write_out(out[0..pos + 8])? }
-        return
-    }
-    let .Some(h) = bgzip.gzip.parse_header(input)? else { return }
-    let d = bgzip.inflate.Decoder.new()
-    let out = std.Vec.zeroed_u8(32768 + 524288)
-    let at = h.len
-    let pos: u64 = 0
-    let from: u64 = 0
-    let crc: u32 = 0
-    loop {
-        let st = d.run(input, mut at, true, mut out, mut pos, 0)?
-        crc = std.hash.crc32_from(crc, out[from..pos])
-        if st is .Done { break }
-        let keep = std.num.min<u64>(pos, 32768)
-        out.copy_within(0, pos - keep, keep)
-        pos = keep
-        from = keep
-    }
-    std.sys.Stdio.eprintln("crc $crc want ${std.bytes.load_u32_le(input, at)}")
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
 }
 
-fn unzstd(path: str, write: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bgzip.zstd.Error } {
-    let input = std.sys.Fs.read(path)?
-    let d = bgzip.zstd.Decoder.new()
-    let out: Vec<u8> = std.Vec.new()
-    let at: u64 = 0
-    let t0 = std.perf.now_ns()
-    let total: u64 = 0
-    while at < input.len() {
-        match bgzip.zstd.parse_frame(input[at..input.len()])? {
-            .Short => { fail bgzip.zstd.Error.Truncated }
-            .Skippable { len, size } => { at += len + size }
-            .Frame(h) => {
-                at += h.len
-                d.start(h)
-                let need = h.window + 8 * bgzip.zstd.OUT_ROOM
-                if out.len() < need { out = std.Vec.zeroed_u8(need) }
-                let pos: u64 = 0
-                let from: u64 = 0
-                loop {
-                    let st = d.run(input, mut at, mut out, mut pos, 0)?
-                    total += pos - from
-                    if write { std.sys.Stdio.write_out(out[from..pos])? }
-                    match st {
-                        .Done => { break }
-                        .NeedInput => { fail bgzip.zstd.Error.Truncated }
-                        .NeedOutput => {
-                            let keep = std.num.min<u64>(pos, h.window)
-                            out.copy_within(0, pos - keep, keep)
-                            pos = keep
-                        }
-                    }
-                    from = pos
-                }
-            }
+priv fn start() -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    let args = try { bgzip.cli.parse(std.os.args_bytes())? } catch {
+        e => {
+            bgzip.files.complain(e.message)
+            std.sys.Stdio.eprintln("Try 'bgzip --help' for the options.")
+            return 1
         }
     }
-    std.sys.Stdio.eprintln("$total bytes ${total * 1000 / (std.perf.now_ns() - t0)} MB/s")
-}
-
-fn zstd(path: str, level: u64, write: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let input = std.sys.Fs.read(path)?
-    let t0 = std.perf.now_ns()
-    let p = bgzip.zstd.Params.for_level(level).fit(input.len())
-    let e = bgzip.zstd.Encoder.new(p)
-    let out = std.Vec.zeroed_u8(32 + bgzip.zstd.bound(input.len()))
-    let size: Option<u64> = .Some(input.len())
-    let pos = bgzip.zstd.write_frame_header(mut out, p.window_log, size, true)
-    pos += e.compress(input, 0, input.len(), true, mut out[pos..out.len()])
-    let t1 = std.perf.now_ns()
-    let h = std.hash.Xxh64.new(0)
-    h.update(input)
-    std.bytes.store_u32_le(mut out.items, pos, (h.finish() & 0xffff_ffff).to_u32())
-    pos += 4
-    std.sys.Stdio.eprintln("Z$level $pos ${input.len() * 1000 / (t1 - t0)} MB/s")
-    if write { std.sys.Stdio.write_out(out[0..pos])? }
+    match args.mode {
+        .Help => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(bgzip.cli.HELP)); 0 }
+        .Version => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bgzip ${bgzip.cli.VERSION}\n")); 0 }
+        .Bench => bgzip.bench.run(args),
+        _ => bgzip.files.run(args).code(),
+    }
 }

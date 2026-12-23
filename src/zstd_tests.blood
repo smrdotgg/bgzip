@@ -30,7 +30,7 @@ priv fn unpack(input: [u8], most: u64) -> Vec<u8> fails { Error } {
     let out = std.Vec.zeroed_u8(most + OUT_ROOM)
     let at = h.len
     let pos: u64 = 0
-    if d.run(input, mut at, mut out, mut pos, 0)? is .NeedInput { fail .Truncated }
+    if d.run(input, mut at, mut out, mut pos, 0, std.u64.MAX)? is .NeedInput { fail .Truncated }
     out.truncate(pos)
     out
 }
@@ -55,6 +55,48 @@ test "matches after long strides" {
     let data = bgzip.samples.sparse(3, 700_000)
     for level in 1..MAX_LEVEL + 1 {
         assert unpack(pack(data, level, 1 << 20), data.len())? == data
+    }
+}
+
+/// Decode through a ring just large enough for the window, a little input at a time.
+priv fn unpack_ring(input: [u8]) -> Vec<u8> fails { Error } {
+    let .Frame(h) = parse_frame(input)? else { fail .Truncated }
+    let d = Decoder.new()
+    d.start(h)
+    let ring = std.Vec.zeroed_u8(ring_size(h.window))
+    let out: Vec<u8> = []
+    let at = h.len
+    let end = at
+    let pos: u64 = 0
+    let wrapped: u64 = 0
+    loop {
+        let from = pos
+        let status = d.run(input[0..end], mut at, mut ring, mut pos, wrapped, pos + 300_000)?
+        out.append_copy(ring.view_of()[from..pos].to_vec())
+        match status {
+            .Done => { return out }
+            .NeedInput => {
+                if end == input.len() { fail .Truncated }
+                end = std.num.min<u64>(end + 10_007, input.len())
+            }
+            .NeedOutput => { if ring.len() - pos < OUT_ROOM { wrapped = pos; pos = 0 } }
+        }
+    }
+}
+
+test "a ring the size of the window is enough" {
+    let data = bgzip.samples.text(4, 900_000)
+    let noisy = bgzip.samples.sparse(8, 900_000)
+    for d in noisy.view_of()[0..300_000] { data.push(d) }
+    for d in noisy { data.push(d) }
+    for level in [1u64, 3, 6, 9] {
+        let p = Params.for_level(level)
+        p.window_log = 17
+        let e = Encoder.new(p)
+        let out = std.Vec.zeroed_u8(bound(data.len()) + 32)
+        let n = write_frame_header(mut out, 17, .None, false)
+        n += e.compress(data, 0, data.len(), true, mut out[n..out.len()])
+        assert unpack_ring(out[0..n])? == data
     }
 }
 

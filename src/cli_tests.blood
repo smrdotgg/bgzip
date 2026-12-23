@@ -1,0 +1,37 @@
+namespace bgzip.cli
+
+priv fn args(words: Vec<str>) -> Args fails { Usage } {
+    let raw: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(w)
+        raw.push(b)
+    }
+    parse(raw)?
+}
+
+priv fn refused(words: Vec<str>) -> bool { try { let _ = args(words)?; false } catch { _ => true } }
+
+test "options combine as in gzip" {
+    let a = args(["-dkc", "-p3", "-S", ".x", "a", "-", "--", "-9"])?
+    assert a.mode is .Decompress && a.keep && a.to_stdout
+    assert a.threads == .Some(3)
+    assert a.suffix is .Some(s) && std.bytes.eq(s, std.bytes.of_str(".x"))
+    assert a.files.len() == 3
+    assert a.files[1].len() == 0
+    assert std.bytes.eq(a.files[2], std.bytes.of_str("-9"))
+}
+
+test "levels depend on the format, wherever it is named" {
+    assert args(["-9"])?.level == .Some(9)
+    assert args(["-12", "--zstd"])?.level == .Some(12)
+    assert args(["--best", "-z"])?.level == .Some(bgzip.zstd.MAX_LEVEL)
+    assert args(["--best"])?.level == .Some(9)
+    assert args(["-0"])?.level == .Some(0)
+    assert refused(["-10"]) && refused(["-z0"]) && refused(["-z13"])
+}
+
+test "mistakes are refused" {
+    assert refused(["-p"]) && refused(["-p", "none"]) && refused(["-p0"]) && refused(["--threads"])
+    assert refused(["-Q"]) && refused(["--nope"]) && refused(["--keep=1"]) && refused(["-S", ""]) && refused(["-Sa/b"])
+}

@@ -261,13 +261,30 @@ priv fn next_reversed(code: u64, len: u64) -> u64 {
 pub fn Decoder.run(
     mut d: Decoder, input: [u8], mut at: u64, final: bool, mut out: [u8], mut pos: u64, base: u64,
 ) -> Status fails { Error } {
+    let status = d.advance(input, mut at, final, mut out, mut pos, base)?
+    give_back(mut at, mut d.bits)
+    status
+}
+
+/// Return whole unread bytes from the bit buffer to the input. The caller may drop what lies
+/// before `at`, so nothing may be owed to it later.
+@overflow(wrap)
+priv fn give_back(mut at: u64, mut b: Bits) {
+    at -= b.count >> 3
+    b.count &= 7
+    b.buffer &= (1u64 << b.count) - 1
+}
+
+priv fn Decoder.advance(
+    mut d: Decoder, input: [u8], mut at: u64, final: bool, mut out: [u8], mut pos: u64, base: u64,
+) -> Status fails { Error } {
     loop {
         match d.stage {
             .Header => {
                 if !final && input.len() - at < IN_SLACK { return .NeedInput }
                 if d.last {
-                    // Give whole unread bytes back; the bits left in the last byte are padding.
-                    at -= d.bits.count >> 3
+                    // The bits left in the last byte are padding.
+                    give_back(mut at, mut d.bits)
                     d.bits = Bits { buffer: 0, count: 0 }
                     d.stage = .Done
                     continue
@@ -337,9 +354,8 @@ priv fn read_header(mut d: Decoder, input: [u8], mut at: u64) fails { Error } {
     let kind = take(mut d.bits, 2)?
     if kind == 0 {
         let _ = take(mut d.bits, d.bits.count & 7)?
-        // Unread whole bytes go back to the input so the block can be copied from it.
-        at -= d.bits.count >> 3
-        d.bits = Bits { buffer: 0, count: 0 }
+        // The block is copied straight from the input.
+        give_back(mut at, mut d.bits)
         if input.len() - at < 4 { fail .Truncated }
         let len = std.bytes.load_u16_le(input, at)
         let inverse = std.bytes.load_u16_le(input, at + 2)
