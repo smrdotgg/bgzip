@@ -24,3 +24,6 @@ jobs:
       - run: blood build -o build/bgzip
       - uses: ./.github/actions/setup-rivals
       - run: tests/interop.sh
+      # macOS has another gzip.
+      - if: runner.os == 'Linux'
+        run: python3 tests/dropin.py

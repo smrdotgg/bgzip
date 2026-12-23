@@ -145,11 +145,85 @@ in_place() {
     echo "$checks $fails" > "$dir/.count.$1"
 }
 
+# What tests/dropin.py doesn't compare: under gzip's and zstd's names, in a folder of its own.
+as_others() {
+    mkdir others && cd others || return
+    local name d i f with
+    for name in gzip gunzip zstd; do ln -s "$bin" $name; done
+    d=$(pwd)
+    zstd_c() { "$d/zstd" -qc "$@"; }
+    zstd_d() { "$d/zstd" -dqc "$@"; }
+
+    # Dictionaries of both kinds, long matches and patches, both ways.
+    mkdir many
+    for i in $(seq 1000 1400); do
+        echo "{\"id\": $i, \"user\": \"name$((i % 7))\", \"tags\": [\"red\", \"blue$((i % 5))\"], \"score\": $((i * 37 % 1009))}" > many/$i
+    done
+    zstd -q --train many/* -o trained --maxdict=4096 2>/dev/null
+    cat many/10* > raw
+    for with in trained raw ../numbers; do
+        for f in many/1399 ../mixed ../empty; do
+            for i in 1 3 6; do
+                ok "zstd reads $f with dictionary $with, level $i" 'zstd_c -$i -D $with $f | zstd -dqc -D $with | cmp -s - $f'
+                ok "we read $f with dictionary $with, level $i" 'zstd -qc -$i -D $with $f | zstd_d -D $with | cmp -s - $f'
+            done
+        done
+    done
+    ok "a dictionary helps" '[ $(zstd_c -D trained many/1399 | wc -c) -lt $(($(zstd_c many/1399 | wc -c) * 2 / 3)) ]'
+    ok "the wrong dictionary is noticed" '! zstd_c -D trained raw | "$d/zstd" -dqc -D raw >/dev/null 2>&1'
+    { cat ../mixed ../noise; echo new; cat ../mixed; } > longer
+    ok "zstd reads long matches" 'zstd_c --long longer | zstd -dqc | cmp -s - longer'
+    ok "long matches help" '[ $(zstd_c --long longer | wc -c) -lt $(($(zstd_c longer | wc -c) * 2 / 3)) ]'
+    ok "zstd reads our patch" 'zstd_c --patch-from=../mixed longer > p.zst && zstd -dqc --patch-from=../mixed p.zst | cmp -s - longer'
+    ok "the patch is small" '[ $(wc -c < p.zst) -lt 1000000 ]'
+    ok "we read its patch" 'zstd -qc --patch-from=../mixed longer | zstd_d --patch-from=../mixed | cmp -s - longer'
+
+    # A change to the input leaves the output well after it as it was.
+    { head -c 1000000 longer; echo inserted; tail -c +1000001 longer; } > changed
+    for name in gzip zstd; do
+        "$d/$name" -qc --rsyncable longer > a.$name
+        "$d/$name" -qc --rsyncable changed > b.$name
+        # Without the checksum and size at the end.
+        ok "--rsyncable for $name" '[ "$(tail -c 1000000 a.$name | head -c 999980 | sum)" = "$(tail -c 1000000 b.$name | head -c 999980 | sum)" ]'
+    done
+
+    # A signal removes the unfinished file, and the process ends of it.
+    for i in INT TERM HUP; do
+        for name in gzip zstd; do
+            ok "$name stops for SIG$i" '[ "$(python3 -c "$interrupt" "$d/$name" $i)" = "True False" ]'
+        done
+    done
+
+    # Only root can give files away.
+    if [ "$(uname)" = Linux ] && sudo -n true 2>/dev/null; then
+        cp ../numbers owned && sudo -n chown 12:34 owned && sudo -n chmod 640 owned
+        ok "keeps the owner" 'sudo -n "$d/gzip" owned && [ "$(stat -c "%u %g %a" owned.gz)" = "12 34 640" ]'
+        ok "keeps it when uncompressing" 'sudo -n "$d/gunzip" owned.gz && [ "$(stat -c "%u %g %a" owned)" = "12 34 640" ]'
+        ok "zstd keeps it" 'sudo -n "$d/zstd" -q owned && [ "$(stat -c "%u %g %a" owned.zst)" = "12 34 640" ]'
+    fi
+    cd ..
+    echo "$checks $fails" > "$dir/.count.$1"
+}
+
+# Start a program on a large file, send it a signal once it writes, and tell whether it ended of that
+# and whether it left anything.
+interrupt='
+import os, signal, subprocess, sys, time
+sent = getattr(signal, "SIG" + sys.argv[2])
+with open("big", "wb") as f: f.truncate(3 << 30)
+out = "big" + (".gz" if sys.argv[1].endswith("gzip") else ".zst")
+p = subprocess.Popen([sys.argv[1], "-k", "-9", "big"], stderr=subprocess.DEVNULL, preexec_fn=lambda: signal.signal(sent, signal.SIG_DFL))
+while not os.path.exists(out) and p.poll() is None: time.sleep(0.01)
+time.sleep(0.05)
+p.send_signal(sent)
+print(p.wait() == -sent, os.path.exists(out))
+'
+
 n=0
-for part in round_trips reads_theirs odd_streams writing in_place; do n=$((n + 1)); $part $n & done
+for part in round_trips reads_theirs odd_streams writing in_place as_others; do n=$((n + 1)); $part $n & done
 wait
 checks=0
-for i in 1 2 3 4 5; do
+for i in 1 2 3 4 5 6; do
     read -r c f < ".count.$i" || { echo "part $i didn't finish"; f=1; c=0; }
     checks=$((checks + c)); fails=$((fails + f))
 done
