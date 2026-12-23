@@ -58,7 +58,8 @@ priv fn join(
     input.enlarge(SPLIT_IN_BUF)
     let scout = bgzip.zstd.Scout.new(h.window)
     let joiner = bgzip.zstd.Joiner.new()
-    let hash = std.hash.Xxh64.new(0)
+    let sums = h.checksum && check
+    if sums { output.sum_up(.Xxh64) }
     let spare: Vec<bgzip.zstd.SplitBlock> = []
     let waiting: Vec<Option<bgzip.zstd.SplitBlock>> = []
     for _ in 0..most { waiting.push(.None) }
@@ -88,20 +89,19 @@ priv fn join(
             if out.len() - pos < bgzip.zstd.OUT_ROOM { wrapped = pos; pos = 0 }
             let from = pos
             pos = try { joiner.finish(ready, mut out, pos, wrapped)? } catch { e => fail .Zstd { error: e } }
-            if h.checksum && check { hash.update(out.view_of()[from..pos]) }
             made += pos - from
-            // As in `Decoder.run`, the last block only counts if the checksum after it is right.
+            let claim: Option<Claim> = .None
             if scout.ended && flying == 1 {
                 if h.content_size is .Some(n) && n != made { fail .Zstd { error: .Corrupt } }
                 if h.checksum {
                     input.need(4)?
                     if input.ready() < 4 { fail .Truncated }
-                    let sum = std.bytes.load_u32_le(input.buf, input.at).to_u64()
+                    if sums { claim = .Some(.Frame(std.bytes.load_u32_le(input.buf, input.at))) }
                     input.at += 4
-                    if check && (hash.finish() & 0xffff_ffff) != sum { fail .Zstd { error: .BadChecksum } }
                 }
             }
-            output.write(out.view_of()[from..pos])?
+            // As in `Decoder.run`, the last block only counts if the checksum after it is right.
+            if claim is .Some(c) { output.write_last(out.view_of()[from..pos], c)? } else { output.write(out.view_of()[from..pos])? }
             spare.push(move ready)
             next += 1
             flying -= 1
