@@ -12,7 +12,7 @@ for line in sys.stdin:
         if m[4].endswith("/" + exe.split("/")[-1]): maps.append((int(m[1], 16), int(m[2], 16), int(m[3], 16)))
         continue
     w = line.split()
-    if len(w) < 2 or not w[0].isdigit(): continue
+    if len(w) < 2 or not w[0].isdigit() or not re.fullmatch('[0-9a-f]+', w[1]): continue
     total += 1; ip = int(w[1], 16)
     for a, k, off in maps:
         if a <= ip < a + k:
