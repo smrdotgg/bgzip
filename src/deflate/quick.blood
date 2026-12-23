@@ -48,89 +48,39 @@ priv fn compress_quick(
 }
 
 /// Parse from `start` to `stop`, or a little past it. Returns where parsing stopped.
+///
+/// `table` has the low 16 bits of the last position for each hash. Whatever it leads to is only a
+/// guess, moved into the window if need be: if the bytes are the same, it's a match.
+@inline(never)
 @overflow(wrap)
 priv fn quick_block(data: [u8], start: u64, stop: u64, mut table: [u16; 98_304], mut t: Tokens) -> u64 {
     t.first = [0; 512]
     t.second = [0; 512]
-    t.count = 0
     let pos = start
+    let n: u64 = 0
     if pos == 0 && stop > 0 {
-        t.lone(data[0])
+        n = 1
+        t.list[0] = data[0].to_u32() | (NONE << 9).to_u32()
+        t.first[data[0].to_u64()] = 1
         pos = 1
     }
     let safe = data.len() - std.num.min<u64>(data.len(), QUICK_TAIL)
-    if pos < NEAR { pos = quick_start(data, pos, std.num.min<u64>(stop, NEAR), safe, mut table, mut t) }
-    if pos >= NEAR { pos = quick_rest(data, pos, stop, safe, mut table, mut t) }
-    while pos < stop {
-        t.lone(data[pos])
-        pos += 1
-    }
-    pos
-}
-
-/// Below this position, not everything 16 bits can lead to is there.
-priv const NEAR: u64 = 65_536
-
-@inline(never)
-priv fn quick_start(data: [u8], start: u64, stop: u64, safe: u64, mut table: [u16; 98_304], mut t: Tokens) -> u64 {
-    quick_parse(data, start, stop, safe, mut table, mut t, true)
-}
-
-@inline(never)
-priv fn quick_rest(data: [u8], start: u64, stop: u64, safe: u64, mut table: [u16; 98_304], mut t: Tokens) -> u64 {
-    quick_parse(data, start, stop, safe, mut table, mut t, false)
-}
-
-/// Add a literal.
-@overflow(wrap)
-priv fn Tokens.lone(mut t: Tokens, byte: u8) {
-    if t.count >= MOST_TOKENS { return }
-    t.list[t.count] = byte.to_u32() | (NONE << 9).to_u32()
-    t.first[byte.to_u64()] += 1
-    t.count += 1
-}
-
-/// Where a position's hash leads: how far back that is, and 0 if the match there is good.
-///
-/// `table` has the low 16 bits of the last position for each hash, which is only a guess. If the
-/// bytes are the same, it's a match. The next position depends on what's found here, so nothing
-/// that can wait should come before the load.
-@inline(always)
-@overflow(wrap)
-priv fn guess(data: [u8], pos: u64, entry: u16, word: u64, early: bool) -> (u64, u64, u64) {
-    if early {
-        let distance = std.num.min<u64>(((pos - 1 - entry.to_u64()) & 0xffff) + 1, std.num.min<u64>(pos, WINDOW))
-        let diff = std.bytes.load_u64_le(data, pos - distance) ^ word
-        return (distance, diff, diff << 32)
-    }
-    let distance = (pos - entry.to_u64()) & 0xffff
-    let diff = std.bytes.load_u64_le(data, pos - distance) ^ word
-    (distance, diff, (diff << 32) | ((distance - 1) >> 15))
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn quick_parse(
-    data: [u8], start: u64, stop: u64, safe: u64, mut table: [u16; 98_304], mut t: Tokens, early: bool,
-) -> u64 {
-    let pos = start
-    let n = t.count
     let misses: u64 = 0
     while pos < stop && pos < safe && n < MOST_TOKENS {
         let word = std.bytes.load_u64_le(data, pos)
         let next = std.bytes.load_u64_le(data, pos + 1)
         let h0 = hash5_of(word) & (FAST_SIZE - 1)
         let h1 = hash5_of(next) & (FAST_SIZE - 1)
-        let (e0, e1) = (table[h0], table[h1])
+        let far = std.num.min<u64>(pos, WINDOW)
+        let d0 = std.num.min<u64>(((pos - 1 - table[h0].to_u64()) & 0xffff) + 1, far)
+        let d1 = std.num.min<u64>(((pos - table[h1].to_u64()) & 0xffff) + 1, far)
         table[h0] = pos.to_u16()
         table[h1] = (pos + 1).to_u16()
-        let (d0, x0, bad0) = guess(data, pos, e0, word, early)
-        let (d1, x1, bad1) = guess(data, pos + 1, e1, next, early)
+        let x0 = std.bytes.load_u64_le(data, pos - d0) ^ word
+        let x1 = std.bytes.load_u64_le(data, pos + 1 - d1) ^ next
         let byte = word & 255
-        // The top bit is set for no match. The compiler would make two branches of comparisons.
-        let none0 = bad0 | (0 - bad0)
-        let none = none0 & (bad1 | (0 - bad1))
-        if (none >> 63) != 0 {
+        // One branch for both.
+        if std.num.min<u64>(x0 << 32, x1 << 32) != 0 {
             let byte1 = next & 255
             t.list[n] = (byte | (byte1 << 9)).to_u32()
             t.first[byte] += 1
@@ -153,9 +103,9 @@ priv fn quick_parse(
         }
         misses = 0
         // If the match is at the second position, the first is a literal.
-        let late = none0 >> 63
-        let x = x0 ^ ((x0 ^ x1) & (0 - late))
-        let distance = d0 ^ ((d0 ^ d1) & (0 - late))
+        let late: u64 = if (x0 << 32) != 0 { 1 } else { 0 }
+        let x = if late == 1 { x1 } else { x0 }
+        let distance = if late == 1 { d1 } else { d0 }
         t.list[n] = (byte | (NONE << 9)).to_u32()
         t.first[byte] += late.to_u32()
         n += late
@@ -174,6 +124,13 @@ priv fn quick_parse(
         table[hash5_of(std.bytes.load_u64_le(data, pos + 2)) & (FAST_SIZE - 1)] = (pos + 2).to_u16()
         pos += length
         if pos < safe { table[hash5_of(std.bytes.load_u64_le(data, pos - 2)) & (FAST_SIZE - 1)] = (pos - 2).to_u16() }
+    }
+    while pos < stop && n < MOST_TOKENS {
+        let byte = data[pos].to_u64()
+        t.list[n] = (byte | (NONE << 9)).to_u32()
+        t.first[byte] += 1
+        n += 1
+        pos += 1
     }
     t.count = n
     pos
