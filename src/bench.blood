@@ -1,47 +1,98 @@
-/// In-process timings, without file or process overhead.
+/// In-process timings, without file or process overhead: `bgzip FILE bench NAME...`, where a name
+/// is `d1` to `d9` for DEFLATE or `z1` to `z12` for Zstandard. Prints the name, the compressed
+/// size, and MB/s for compression and decompression, each the best of a few passes.
 namespace bgzip.bench
 
-priv const ROUNDS: u64 = 5
+priv const JOB: u64 = 1 << 20
 
-priv fn mb_per_s(bytes: u64, ns: u64) -> u64 { bytes * 1_000 / std.num.max<u64>(ns, 1) }
+priv fn mb_per_s(bytes: u64, ns: u64) -> str {
+    let tenths = bytes * 10_000 / std.num.max<u64>(ns, 1)
+    "${tenths / 10}.${tenths % 10}"
+}
 
-pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bgzip.inflate.Error } {
+pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bgzip.inflate.Error, bgzip.zstd.Error } {
     let data = std.sys.Fs.read(args[0])?
     for i in 2..args.len() {
-        let level = std.num.parse_u64(args[i]) ?? 6
-        let e = bgzip.deflate.Encoder.new(level)
-        let job: u64 = 1 << 20
-        let out = std.Vec.zeroed_u8(bgzip.deflate.bound(job) * (data.len() / job + 1))
-        let pack: u64 = std.u64.MAX
-        let size: u64 = 0
-        for _ in 0..ROUNDS {
-            let t = std.perf.now_ns()
-            size = 0
-            let at: u64 = 0
-            while at < data.len() {
-                let end = std.num.min<u64>(at + job, data.len())
-                size += e.compress(data, at, end, end == data.len(), mut out[size..out.len()])
-                at = end
-            }
-            pack = std.num.min<u64>(pack, std.perf.now_ns() - t)
-        }
-        let d = bgzip.inflate.Decoder.new()
-        let window = std.Vec.zeroed_u8(32_768 + 524_288)
-        let unpack: u64 = std.u64.MAX
-        for _ in 0..ROUNDS {
-            let t = std.perf.now_ns()
-            d.reset()
-            let at: u64 = 0
-            let pos: u64 = 0
-            loop {
-                let status = d.run(out[0..size], mut at, true, mut window, mut pos, 0)?
-                if status is .Done { break }
-                window.copy_within(0, pos - 32_768, 32_768)
-                pos = 32_768
-            }
-            unpack = std.num.min<u64>(unpack, std.perf.now_ns() - t)
-        }
-        let line = "deflate $level: $size bytes, ${mb_per_s(data.len(), pack)} MB/s, inflate ${mb_per_s(data.len(), unpack)} MB/s\n"
-        std.sys.Stdio.write_out(line)?
+        let name = args[i]
+        let level = std.num.parse_u64(name[1..name.len()]) ?? 6
+        if name.starts_with("z") { zstd(data, name, level)? } else { deflate(data, name, level)? }
     }
+}
+
+priv fn deflate(data: [u8], name: str, level: u64) needs { std.sys.Stdio } fails { std.sys.IoError, bgzip.inflate.Error } {
+    let e = bgzip.deflate.Encoder.new(level)
+    let out = std.Vec.zeroed_u8(bgzip.deflate.bound(JOB) * (data.len() / JOB + 1))
+    let pack: u64 = std.u64.MAX
+    let size: u64 = 0
+    let want: u32 = 0
+    for _ in 0..2u64 {
+        let t = std.perf.now_ns()
+        size = 0
+        let at: u64 = 0
+        while at < data.len() {
+            let end = std.num.min<u64>(at + JOB, data.len())
+            size += e.compress(data, at, end, end == data.len(), mut out[size..out.len()])
+            at = end
+        }
+        want = std.hash.crc32(data)
+        pack = std.num.min<u64>(pack, std.perf.now_ns() - t)
+    }
+    let d = bgzip.inflate.Decoder.new()
+    let window = std.Vec.zeroed_u8(32_768 + 524_288)
+    let unpack: u64 = std.u64.MAX
+    for _ in 0..3u64 {
+        let t = std.perf.now_ns()
+        d.reset()
+        let crc: u32 = 0
+        let at: u64 = 0
+        let pos: u64 = 0
+        let from: u64 = 0
+        loop {
+            let status = d.run(out[0..size], mut at, true, mut window, mut pos, 0)?
+            crc = std.hash.crc32_from(crc, window[from..pos])
+            if status is .Done { break }
+            window.copy_within(0, pos - 32_768, 32_768)
+            pos = 32_768
+            from = pos
+        }
+        unpack = std.num.min<u64>(unpack, std.perf.now_ns() - t)
+        assert crc == want
+    }
+    std.sys.Stdio.write_out("$name $size ${mb_per_s(data.len(), pack)} ${mb_per_s(data.len(), unpack)}\n")?
+}
+
+priv fn zstd(data: [u8], name: str, level: u64) needs { std.sys.Stdio } fails { std.sys.IoError, bgzip.zstd.Error } {
+    let p = bgzip.zstd.Params.for_level(level).fit(data.len())
+    let e = bgzip.zstd.Encoder.new(p)
+    let out = std.Vec.zeroed_u8(32 + bgzip.zstd.bound(data.len()))
+    let pack: u64 = std.u64.MAX
+    let size: u64 = 0
+    for _ in 0..2u64 {
+        let t = std.perf.now_ns()
+        let known: Option<u64> = .Some(data.len())
+        size = bgzip.zstd.write_frame_header(mut out, p.window_log, known, true)
+        size += e.compress(data, 0, data.len(), true, mut out[size..out.len()])
+        let h = std.hash.Xxh64.new(0)
+        h.update(data)
+        std.bytes.store_u32_le(mut out.items, size, (h.finish() & 0xffff_ffff).to_u32())
+        size += 4
+        pack = std.num.min<u64>(pack, std.perf.now_ns() - t)
+    }
+    let .Frame(h) = bgzip.zstd.parse_frame(out)? else { return }
+    let d = bgzip.zstd.Decoder.new()
+    let window = std.Vec.zeroed_u8(h.window + 4 * bgzip.zstd.OUT_ROOM)
+    let unpack: u64 = std.u64.MAX
+    for _ in 0..3u64 {
+        let t = std.perf.now_ns()
+        d.start(h)
+        let at = h.len
+        let pos: u64 = 0
+        // The frame's checksum stands in for comparing the bytes.
+        while d.run(out[0..size], mut at, mut window, mut pos, 0)? is .NeedOutput {
+            window.copy_within(0, pos - h.window, h.window)
+            pos = h.window
+        }
+        unpack = std.num.min<u64>(unpack, std.perf.now_ns() - t)
+    }
+    std.sys.Stdio.write_out("$name $size ${mb_per_s(data.len(), pack)} ${mb_per_s(data.len(), unpack)}\n")?
 }

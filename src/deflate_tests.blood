@@ -12,25 +12,9 @@ priv fn inflate_all(input: [u8], size: u64) -> Vec<u8> fails { bgzip.inflate.Err
     out
 }
 
-/// Text-like data: words from a small vocabulary, some noise, and long runs.
-priv fn sample(seed: u64, n: u64) -> Vec<u8> {
-    let rng = std.rand.seeded(seed)
-    let words = ["the ", "of ", "compression ", "a ", "zebra", "\n", "0123456789", "blood "]
-    let out: Vec<u8> = []
-    while out.len() < n {
-        match rng.below(40) {
-            0 => { for _ in 0..rng.below(600) { out.push('a') } }
-            1 => { for _ in 0..rng.below(200) { out.push(rng.next().to_u8()) } }
-            _ => { for c in std.bytes.of_str(words[rng.below(8)]) { out.push(c) } }
-        }
-    }
-    out.truncate(n)
-    out
-}
-
 test "every level round trips" {
     for size in [0u64, 1, 2, 3, 15, 16, 17, 300, 5_000, 70_000, 400_000] {
-        let data = sample(size, size)
+        let data = bgzip.samples.text(size, size)
         for level in 0..10u64 {
             let e = Encoder.new(level)
             let out = std.Vec.zeroed_u8(bound(size))
@@ -42,7 +26,7 @@ test "every level round trips" {
 }
 
 test "joined jobs decode as one stream and reuse the encoder" {
-    let data = sample(9, 300_000)
+    let data = bgzip.samples.text(9, 300_000)
     for level in 0..10u64 {
         let e = Encoder.new(level)
         let whole: Vec<u8> = []
@@ -55,6 +39,16 @@ test "joined jobs decode as one stream and reuse the encoder" {
             at = end
         }
         assert inflate_all(whole, data.len())? == data
+    }
+}
+
+test "matches after long strides" {
+    let data = bgzip.samples.sparse(3, 400_000)
+    for level in 1..10u64 {
+        let e = Encoder.new(level)
+        let out = std.Vec.zeroed_u8(bound(data.len()))
+        let n = e.compress(data, 0, data.len(), true, mut out)
+        assert inflate_all(out[0..n], data.len())? == data
     }
 }
 

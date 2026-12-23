@@ -1,0 +1,69 @@
+name: Bench
+on:
+  workflow_dispatch:
+    inputs:
+      names:
+        description: Formats and levels
+        default: d1 d2 d6 d9 z1 z2 z3 z4 z5 z6 z9 z12
+      base:
+        description: Also build and time this commit
+        default: ""
+      flags:
+        description: Extra flags for blood build
+        default: ""
+      rounds:
+        default: "3"
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        half: [d, z]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      NAMES: ${{ inputs.names }}
+      BASE: ${{ inputs.base }}
+      FLAGS: ${{ inputs.flags }}
+      ROUNDS: ${{ inputs.rounds }}
+      HALF: ${{ matrix.half }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/cache@v4
+        with:
+          path: |
+            bench/corpus
+            bench/rivals
+          key: bench-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
+      - run: bench/fetch.sh
+      - name: Build
+        run: |
+          blood build $FLAGS -o build/bgzip
+          if [ -n "$BASE" ]; then
+            git worktree add ../base "$BASE"
+            (cd ../base && blood build -o "$GITHUB_WORKSPACE/build/base")
+          fi
+      - name: Time
+        run: |
+          names=$(printf '%s\n' $NAMES | grep "^$HALF" | xargs)
+          [ -n "$names" ] || exit 0
+          file=bench/corpus/silesia.tar
+          tools=("bgzip=build/bgzip $file bench")
+          [ -z "$BASE" ] || tools+=("base=build/base $file bench")
+          tools+=("C=bench/rivals/rivals $file")
+          { echo "### $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
+            python3 bench/bench.py --rounds "$ROUNDS" $names -- "${tools[@]}"; } | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ matrix.half }}
+          path: |
+            result.md
+            bench.json
+          if-no-files-found: ignore

@@ -1,0 +1,35 @@
+name: Set up Blood
+description: Install the pinned Blood compiler from its GitHub release
+runs:
+  using: composite
+  steps:
+    - name: Pick the archive
+      id: pick
+      shell: bash
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) name=linux-x86_64 sum=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+          Linux-ARM64) name=linux-arm64 sum=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
+          macOS-ARM64) name=macos-arm64 sum=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+          *) echo "No Blood release for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        echo "file=blood-0.0.19-$name.tar.gz" >> "$GITHUB_OUTPUT"
+        echo "sum=$sum" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ~/blood-dist
+        key: ${{ steps.pick.outputs.file }}-${{ steps.pick.outputs.sum }}
+    - name: Download, verify and unpack
+      shell: bash
+      env:
+        FILE: ${{ steps.pick.outputs.file }}
+        SUM: ${{ steps.pick.outputs.sum }}
+      run: |
+        mkdir -p ~/blood-dist ~/blood
+        cd ~/blood-dist
+        [ -f "$FILE" ] || curl -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.19/$FILE"
+        echo "$SUM  $FILE" | shasum -a 256 -c -
+        tar xzf "$FILE" -C ~/blood
+        bin=$(dirname "$(find ~/blood -type f -name blood -perm -u+x | head -1)")
+        echo "$bin" >> "$GITHUB_PATH"
+        "$bin/blood" --version

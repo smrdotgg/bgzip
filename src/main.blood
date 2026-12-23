@@ -2,6 +2,7 @@ namespace bgzip
 
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error, bgzip.zstd.Error } {
     let args = std.os.args()
+    if args.len() > 2 && args[1] == "zstd" { zstd(args[0], std.num.parse_u64(args[2]) ?? 3, args.len() > 3)?; return }
     if args.len() > 1 && args[1] == "unzstd" { unzstd(args[0], args.len() > 2)?; return }
     if args.len() > 1 && args[1] == "bench" { bgzip.bench.run(args)?; return }
     let input = std.sys.Fs.read(args[0])?
@@ -82,4 +83,22 @@ fn unzstd(path: str, write: bool) needs { std.sys.Fs, std.sys.Stdio } fails { st
         }
     }
     std.sys.Stdio.eprintln("$total bytes ${total * 1000 / (std.perf.now_ns() - t0)} MB/s")
+}
+
+fn zstd(path: str, level: u64, write: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Fs.read(path)?
+    let t0 = std.perf.now_ns()
+    let p = bgzip.zstd.Params.for_level(level).fit(input.len())
+    let e = bgzip.zstd.Encoder.new(p)
+    let out = std.Vec.zeroed_u8(32 + bgzip.zstd.bound(input.len()))
+    let size: Option<u64> = .Some(input.len())
+    let pos = bgzip.zstd.write_frame_header(mut out, p.window_log, size, true)
+    pos += e.compress(input, 0, input.len(), true, mut out[pos..out.len()])
+    let t1 = std.perf.now_ns()
+    let h = std.hash.Xxh64.new(0)
+    h.update(input)
+    std.bytes.store_u32_le(mut out.items, pos, (h.finish() & 0xffff_ffff).to_u32())
+    pos += 4
+    std.sys.Stdio.eprintln("Z$level $pos ${input.len() * 1000 / (t1 - t0)} MB/s")
+    if write { std.sys.Stdio.write_out(out[0..pos])? }
 }

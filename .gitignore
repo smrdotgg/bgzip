@@ -5,3 +5,5 @@
 /bench/out/
 *.profraw
 *.profdata
+/bench.json
+/result.md
