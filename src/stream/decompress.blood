@@ -110,13 +110,13 @@ pub fn decompress(
     if how.threads < 2 { return decode(mut input, mut output, how)? }
     let full: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
     let spare: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
-    for _ in 0..PIECES { let _ = spare.send(Piece { data: [], len: 0 }) }
+    for _ in 0..PIECES { let _ = spare.send(Piece.new()) }
     let total: u64 = 0
     let result: Result<End, Fault> = scope {
         let writer = fork { write_pieces(sink, full, spare)? }
         let piped = Output {
             sink: .None, total: 0, read: 0, meter: output.meter.clone(), next: output.next, spoke: false,
-            pipe: .Some(Pipe { full, spare }), watch: output.watch,
+            pipe: .Some(Pipe { full, spare }), start: .None, sum: Sum.new(.None), watch: output.watch,
         }
         let decoded: Result<End, Fault> = try { .Ok(decode(mut input, mut piped, how)?) } catch { e => .Err(e) }
         total = piped.total
@@ -179,39 +179,30 @@ priv fn gzip_member(
     let head = header(mut input)?.len
     input.at += head
     end.overhead += head + 8
-    let got = inflate(mut d, mut input, mut output, threads)?
+    let made = inflate(mut d, mut input, mut output, threads)?
     input.need(8)?
     if input.len - input.at < 8 { fail .Truncated }
     let crc = std.bytes.load_u32_le(input.buf, input.at)
     let size = std.bytes.load_u32_le(input.buf, input.at + 4)
     input.at += 8
-    check(got, crc, size)?
+    output.claim(.Trailer { crc, sized: (made & 0xffff_ffff) == size.to_u64() })?
     end.crc = crc
 }
 
-/// What came out of a member.
-@derive(Copy)
-priv struct Plain { crc: u32, size: u64 }
-
-priv fn check(got: Plain, crc: u32, size: u32) fails { Fault } {
-    let checksum = got.crc != crc
-    let length = (got.size & 0xffff_ffff) != size.to_u64()
-    if checksum || length { fail .BadTrailer { checksum, length } }
-}
-
-/// Uncompress one DEFLATE stream.
+/// Uncompress one DEFLATE stream. Returns the size of its content.
 priv fn inflate(
     mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output, threads: u64,
-) -> Plain needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
+) -> u64 needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     d.reset()
-    let got = Plain { crc: 0, size: 0 }
+    output.sum_up(.Crc32)
+    let made: u64 = 0
     let from = input.total - input.ready()
     // How much input to use before the next try at sharing the work.
     let next = CHUNKS_AFTER
     loop {
         let used = input.total - input.ready() - from
-        if threads > 2 && used >= next && got.size >= bgzip.inflate.WINDOW && input.has(CHUNKS_AFTER)? {
-            if inflate_in_chunks(mut d, mut got, threads - 1, used, mut input, mut output)? { return got }
+        if threads > 2 && used >= next && made >= bgzip.inflate.WINDOW && input.has(CHUNKS_AFTER)? {
+            if inflate_in_chunks(mut d, mut made, threads - 1, used, mut input, mut output)? { return made }
             next = input.total - input.ready() - from + TRY_AGAIN
         }
         let data = input.buf.view_of()[0..input.len]
@@ -222,11 +213,10 @@ priv fn inflate(
                 fail .Inflate { error: e }
             }
         }
-        got.crc = std.hash.crc32_from(got.crc, d.fresh())
-        got.size += d.fresh().len()
-        output.write(d.fresh())?
+        made += d.fresh().len()
+        output.write_from(mut d)?
         match status {
-            .Done => return got
+            .Done => return made
             .NeedInput => { input.need(input.len - input.at + 1)? }
             .NeedOutput | .Between => {}
         }

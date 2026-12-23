@@ -24,16 +24,16 @@ priv const MOST_MISSES: u64 = 12
 /// Decode on, on `workers` threads besides this one. Returns whether the stream has ended. If not,
 /// this wasn't worth it. `made` and `used` tell how much output and input there was so far.
 priv fn inflate_in_chunks(
-    mut d: bgzip.inflate.Decoder, mut got: Plain, workers: u64, used: u64, mut input: Input, mut output: Output,
+    mut d: bgzip.inflate.Decoder, mut made: u64, workers: u64, used: u64, mut input: Input, mut output: Output,
 ) -> bool needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     let most = workers * 2 + 2
     let todo: std.sync.Channel<bgzip.inflate.Chunk> = std.sync.Channel.new<bgzip.inflate.Chunk>(most)
     let done: std.sync.Channel<bgzip.inflate.Chunk> = std.sync.Channel.new<bgzip.inflate.Chunk>(most)
-    let share = std.num.min<u64>(std.num.max<u64>(used * CHUNK_OUT / (got.size + 1), LEAST_CHUNK), MOST_CHUNK)
+    let share = std.num.min<u64>(std.num.max<u64>(used * CHUNK_OUT / (made + 1), LEAST_CHUNK), MOST_CHUNK)
     let result: Result<bool, Fault> = scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..workers { tasks.push(fork { explore(todo, done) }) }
-        let result: Result<bool, Fault> = try { .Ok(follow(mut d, mut got, most, share, mut input, mut output, todo, done)?) } catch { e => .Err(e) }
+        let result: Result<bool, Fault> = try { .Ok(follow(mut d, mut made, most, share, mut input, mut output, todo, done)?) } catch { e => .Err(e) }
         todo.close()
         for t in move tasks { let _ = std.tasks.Task.join(move t) }
         result
@@ -110,14 +110,13 @@ priv fn Dealer.take(mut s: Dealer, done: std.sync.Channel<bgzip.inflate.Chunk>) 
 }
 
 /// Write what the decoder just made.
-priv fn put(d: bgzip.inflate.Decoder, mut got: Plain, mut output: Output) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
-    got.crc = std.hash.crc32_from(got.crc, d.fresh())
-    got.size += d.fresh().len()
-    output.write(d.fresh())?
+priv fn put(mut d: bgzip.inflate.Decoder, mut made: u64, mut output: Output) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    made += d.fresh().len()
+    output.write_from(mut d)?
 }
 
 priv fn follow(
-    mut d: bgzip.inflate.Decoder, mut got: Plain, most: u64, share: u64, mut input: Input, mut output: Output,
+    mut d: bgzip.inflate.Decoder, mut made: u64, most: u64, share: u64, mut input: Input, mut output: Output,
     todo: std.sync.Channel<bgzip.inflate.Chunk>, done: std.sync.Channel<bgzip.inflate.Chunk>,
 ) -> bool needs { std.os.Libc, std.sys.Signals } fails { Fault } {
     input.enlarge(share + PAST)
@@ -137,8 +136,8 @@ priv fn follow(
             let stop = if c.final { 1u64 << 62 } else { c.to * 8 }
             if c.found is .Some((first, last)) && !took {
                 if between && first == d.used(at) {
-                    while !d.play(mut c) { put(d, mut got, mut output)? }
-                    put(d, mut got, mut output)?
+                    while !d.play(mut c) { put(mut d, mut made, mut output)? }
+                    put(mut d, mut made, mut output)?
                     d.jump(c.data, mut at, last)
                     took = true
                     continue
@@ -151,7 +150,7 @@ priv fn follow(
                     fail .Inflate { error: e }
                 }
             }
-            put(d, mut got, mut output)?
+            put(mut d, mut made, mut output)?
             between = status is .Between
             if status is .Done { ended = true }
             if status is .Done || status is .NeedInput { break }

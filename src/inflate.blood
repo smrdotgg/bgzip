@@ -126,6 +126,25 @@ pub fn Decoder.reset(mut d: Decoder) {
     d.from = 0
 }
 
+/// Output that was taken out of a decoder along with its buffer.
+pub struct Buffer { priv out: Vec<[u8; 294_912]>, priv from: u64, priv to: u64 }
+
+pub fn Buffer.none() -> Buffer { Buffer { out: [], from: 0, to: 0 } }
+
+pub fn Buffer.content(b: Buffer) -> [u8] { b.out[0][b.from..b.to] }
+
+/// Put the buffer with what the last run decoded into `b`, and go on with the one that was there.
+pub fn Decoder.trade(mut d: Decoder, mut b: Buffer) {
+    if b.out.len() == 0 { b.out = std.Vec.filled<[u8; 294_912]>(1, [0; 294_912]) }
+    b.from = d.from
+    b.to = d.pos
+    let kept = std.num.min<u64>(d.pos, WINDOW)
+    let _ = std.slice.copy_bytes(mut b.out[0][0..kept], d.out[0][d.pos - kept..d.pos])
+    std.mem.swap(mut b.out, mut d.out)
+    d.pos = kept
+    d.from = kept
+}
+
 /// What the last run decoded, even if it failed.
 pub fn Decoder.fresh(d: Decoder) -> [u8] { d.out[0][d.from..d.pos] }
 

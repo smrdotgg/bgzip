@@ -159,17 +159,30 @@ pub struct Output {
     priv meter: Option<Meter>
     priv next: u64
     pub spoke: bool
-    /// The way to the thread that writes, if there is one.
+    /// The way to the thread that writes, if there is one, and the checksum it's to start.
     priv pipe: Option<Pipe>
+    priv start: Option<SumKind>
+    /// Otherwise, the checksum so far.
+    priv sum: Sum
     /// Signals to stop for.
     priv watch: Option<view std.sys.SignalWatcher>
 }
 
 /// Data on its way to a writing thread, and the buffers it came in on their way back.
-priv struct Pipe { full: view std.sync.Channel<Piece>, spare: view std.sync.Channel<Piece> }
+pub struct Pipe { full: view std.sync.Channel<Piece>, spare: view std.sync.Channel<Piece> }
 
-/// The first `len` bytes of `data` are to be written.
-priv struct Piece { data: Vec<u8>, len: u64 }
+/// The first `len` bytes of `data` are to be written, or what's in `buffer` if that isn't empty.
+pub struct Piece {
+    data: Vec<u8>
+    len: u64
+    buffer: bgzip.inflate.Buffer
+    given: bool
+    /// A checksum to start before this, and what it has to be after.
+    start: Option<SumKind>
+    claim: Option<Claim>
+}
+
+pub fn Piece.new() -> Piece { Piece { data: [], len: 0, buffer: bgzip.inflate.Buffer.none(), given: false, start: .None, claim: .None } }
 
 /// Bytes per piece, and how many go around. Together they should fit a core's own cache.
 priv const PIECE: u64 = 393_216
@@ -190,7 +203,7 @@ priv const NEXT_WORD: u64 = 160_000_000
 pub fn Output.new(fd: Option<i32>, watch: Option<view std.sys.SignalWatcher>, meter: Option<Meter>) -> Output {
     Output {
         sink: if fd is .Some(n) { .Some(Sink { fd: n, holes: false, at: 0 }) } else { .None },
-        total: 0, read: 0, meter: meter.clone(), next: std.perf.now_ns() + FIRST_WORD, spoke: false, pipe: .None, watch,
+        total: 0, read: 0, meter: meter.clone(), next: std.perf.now_ns() + FIRST_WORD, spoke: false, pipe: .None, start: .None, sum: Sum.new(.None), watch,
     }
 }
 
@@ -208,17 +221,40 @@ pub fn Output.make_holes(mut o: Output) needs { std.os.Libc } {
 }
 
 pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
-    if o.watch is .Some(w) {
-        let came = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
-        if came is .Some(signal) { fail .Stopped { signal } }
-    }
-    o.total += data.len()
+    o.stop_for_signals()?
     if o.pipe is .Some(p) {
-        p.put(data)?
-    } else if o.sink is .Some(sink) {
-        sink.put(data)?
-        o.sink = .Some(sink)
+        p.put(data, mut o.start, .None)?
+    } else {
+        o.sum.add(data)
+        if o.sink is .Some(sink) {
+            sink.put(data)?
+            o.sink = .Some(sink)
+        }
     }
+    o.count(data.len())
+}
+
+/// Write what `d` made last.
+pub fn Output.write_from(mut o: Output, mut d: bgzip.inflate.Decoder) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    let size = d.fresh().len()
+    if o.pipe is .None || size < WORTH_GIVING { return o.write(d.fresh())? }
+    o.stop_for_signals()?
+    if o.pipe is .Some(p) { p.give(mut d, mut o.start)? }
+    o.count(size)
+}
+
+/// With this much output in a decoder's buffer, passing on the buffer is quicker than copying.
+priv const WORTH_GIVING: u64 = 131_072
+
+pub fn Output.stop_for_signals(o: Output) needs { std.sys.Signals } fails { Fault } {
+    let .Some(w) = o.watch else { return }
+    let came = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
+    if came is .Some(signal) { fail .Stopped { signal } }
+}
+
+/// Another `size` bytes are on their way.
+pub fn Output.count(mut o: Output, size: u64) needs { std.os.Libc } {
+    o.total += size
     if o.meter is .Some(m) {
         let now = std.perf.now_ns()
         if now >= o.next {
@@ -296,18 +332,38 @@ priv fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { Fault } {
     }
 }
 
-/// Hand `data` to the writing thread.
-priv fn Pipe.put(p: Pipe, data: [u8]) fails { Fault } {
+/// An empty piece to fill.
+priv fn Pipe.next(p: Pipe, mut start: Option<SumKind>) -> Piece fails { Fault } {
+    // No more come back once the writer has failed. Its own fault is the one to report.
+    let piece = try { p.spare.recv()? } catch { _ => fail .Write { error: std.os.Errno { code: std.os.EPIPE } } }
+    piece.len = 0
+    piece.given = false
+    piece.start = std.Option.take(mut start)
+    piece.claim = .None
+    piece
+}
+
+/// Hand `data` to the writing thread, and what's claimed about everything up to its end.
+pub fn Pipe.put(p: Pipe, data: [u8], mut start: Option<SumKind>, claim: Option<Claim>) fails { Fault } {
     let at: u64 = 0
-    while at < data.len() {
-        // No more buffers come back once the writer has failed. Its own fault is the one to report.
-        let piece = try { p.spare.recv()? } catch { _ => fail .Write { error: std.os.Errno { code: std.os.EPIPE } } }
+    while at < data.len() || (at == 0 && claim is .Some(_)) {
+        let piece = p.next(mut start)?
         if piece.data.len() == 0 { piece.data = std.Vec.zeroed_u8(PIECE) }
         piece.len = std.num.min<u64>(data.len() - at, PIECE)
         let _ = std.slice.copy_bytes(mut piece.data[0..piece.len], data[at..at + piece.len])
         at += piece.len
+        if at == data.len() { piece.claim = claim }
         let _ = p.full.send(move piece)
+        if at == data.len() { return }
     }
+}
+
+/// Hand over the buffer with what `d` just made.
+priv fn Pipe.give(p: Pipe, mut d: bgzip.inflate.Decoder, mut start: Option<SumKind>) fails { Fault } {
+    let piece = p.next(mut start)?
+    d.trade(mut piece.buffer)
+    piece.given = true
+    let _ = p.full.send(move piece)
 }
 
 /// Write what comes through `full` until it's closed.
@@ -316,9 +372,17 @@ priv fn write_pieces(
 ) needs { std.os.Libc } fails { Fault } {
     defer spare.close()
     let sink = given
+    let sum = Sum.new(.None)
     loop {
         let piece = try { full.recv()? } catch { _ => return }
-        sink.put(piece.data.view_of()[0..piece.len])?
+        if std.Option.take(mut piece.start) is .Some(kind) { sum = Sum.new(kind) }
+        let data = if piece.given { piece.buffer.content() } else { piece.data.view_of()[0..piece.len] }
+        sum.add(data)
+        if piece.claim is .Some(claim) {
+            sum.check(claim)?
+            sum.kind = .None
+        }
+        sink.put(data)?
         let _ = spare.send(move piece)
     }
 }

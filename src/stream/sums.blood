@@ -1,0 +1,66 @@
+/// Checksums of the output. Whichever thread writes also keeps them, as decoding on one thread and
+/// making copies on many is already as much as one can do.
+namespace bgzip.stream
+
+@derive(Copy, Eq)
+pub enum SumKind { None, Crc32, Xxh64 }
+
+/// A checksum so far, or none.
+pub struct Sum { priv kind: SumKind, priv crc: u32, priv hash: std.hash.Xxh64 }
+
+pub fn Sum.new(kind: SumKind) -> Sum { Sum { kind, crc: 0, hash: std.hash.Xxh64.new(0) } }
+
+/// What the input says about its content.
+@derive(Copy)
+pub enum Claim {
+    /// The checksum in a gzip trailer, and whether the size next to it was right.
+    Trailer { crc: u32, sized: bool }
+    /// The low half of a frame's checksum.
+    Frame(u32)
+}
+
+pub fn Sum.add(mut s: Sum, data: [u8]) {
+    match s.kind {
+        .None => {}
+        .Crc32 => { s.crc = std.hash.crc32_from(s.crc, data) }
+        .Xxh64 => { s.hash.update(data) }
+    }
+}
+
+pub fn Sum.check(s: Sum, claim: Claim) fails { Fault } {
+    match claim {
+        .Trailer { crc, sized } => {
+            let checksum = s.crc != crc
+            if checksum || !sized { fail .BadTrailer { checksum, length: !sized } }
+        }
+        .Frame(low) => {
+            if (s.hash.finish() & 0xffff_ffff) != low.to_u64() { fail .Zstd { error: .BadChecksum } }
+        }
+    }
+}
+
+/// Keep a new checksum of what's written from here on.
+pub fn Output.sum_up(mut o: Output, kind: SumKind) {
+    if o.pipe is .Some(_) { o.start = .Some(kind) } else { o.sum = Sum.new(kind) }
+}
+
+/// The input claims this about what was written since `sum_up`. If it's wrong, that's a fault,
+/// though it may only come up later.
+pub fn Output.claim(mut o: Output, claim: Claim) fails { Fault } {
+    if o.pipe is .Some(p) { return p.put([], mut o.start, .Some(claim))? }
+    o.sum.check(claim)?
+    o.sum.kind = .None
+}
+
+/// Write the last of what `claim` is about, unless the claim is wrong.
+pub fn Output.write_last(mut o: Output, data: [u8], claim: Claim) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    if o.pipe is .None {
+        o.sum.add(data)
+        o.sum.check(claim)?
+        o.sum.kind = .None
+        return o.write(data)?
+    }
+    o.stop_for_signals()?
+    if o.pipe is .Some(p) { p.put(data, mut o.start, .Some(claim))? }
+    o.count(data.len())
+}

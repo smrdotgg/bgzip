@@ -129,7 +129,7 @@ priv fn zip_member(
     let size = std.bytes.load_u32_le(head, 22)
     let sizes_follow = (std.bytes.load_u16_le(head, 6) & 8) != 0
     skip(mut input, ZIP_HEADER + std.bytes.load_u16_le(head, 26).to_u64() + std.bytes.load_u16_le(head, 28).to_u64())?
-    let got = if deflated { inflate(mut d, mut input, mut output, 1)? } else { stored(mut input, mut output, packed.to_u64())? }
+    let made = if deflated { inflate(mut d, mut input, mut output, 1)? } else { stored(mut input, mut output, packed.to_u64())? }
     if sizes_follow {
         input.need(16)?
         // The signature is optional.
@@ -140,7 +140,7 @@ priv fn zip_member(
         size = std.bytes.load_u32_le(input.buf, at + 8)
         input.at = at + 12
     }
-    check(got, crc, size)?
+    output.claim(.Trailer { crc, sized: (made & 0xffff_ffff) == size.to_u64() })?
     input.need(4)?
     end.more = input.len - input.at >= 4 && std.bytes.load_u32_le(input.buf, input.at) == ZIP_LOCAL
     end.crc = crc
@@ -152,17 +152,16 @@ priv fn skip(mut input: Input, size: u64) needs { std.os.Libc } fails { Fault } 
     if input.pass(size)? > 0 { fail .Truncated }
 }
 
-priv fn stored(mut input: Input, mut output: Output, size: u64) -> Plain needs { std.os.Libc, std.sys.Signals } fails { Fault } {
-    let got = Plain { crc: 0, size: 0 }
-    while got.size < size {
+priv fn stored(mut input: Input, mut output: Output, size: u64) -> u64 needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    output.sum_up(.Crc32)
+    let made: u64 = 0
+    while made < size {
         input.need(1)?
-        let n = std.num.min<u64>(size - got.size, input.len - input.at)
+        let n = std.num.min<u64>(size - made, input.len - input.at)
         if n == 0 { fail .Truncated }
-        let data = input.buf.view_of()[input.at..input.at + n]
-        got.crc = std.hash.crc32_from(got.crc, data)
-        got.size += n
-        output.write(data)?
+        made += n
+        output.write(input.buf.view_of()[input.at..input.at + n])?
         input.at += n
     }
-    got
+    made
 }
