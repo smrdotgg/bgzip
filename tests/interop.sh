@@ -90,6 +90,33 @@ odd_streams() {
     echo "$checks $fails" > "$dir/.count.$1"
 }
 
+# Uncompressing with and without a thread that writes: the same data, faults and statuses.
+writing() {
+    gzip -c mixed > m.gz
+    zstd -qc mixed > m.zst
+    { head -c 900000 m.gz; printf "\xa5\x5a\xa5"; tail -c +900004 m.gz; } > bad-m.gz
+    { head -c 900000 m.zst; printf "\xa5\x5a\xa5"; tail -c +900004 m.zst; } > bad-m.zst
+    head -c 900000 m.gz > cut-m.gz
+    head -c 900000 m.zst > cut-m.zst
+    local f p status want; want=$(cat mixed mixed | sum)
+    for p in 1 2 5; do
+        ok "gzip and zstd together, $p threads" '[ "$(cat m.gz m.zst | "$bin" -dc -p$p | sum)" = "$want" ]'
+        for f in m.gz m.zst; do
+            ok "$f as a file, $p threads" '[ "$("$bin" -dc -p$p $f | sum)" = "$(sum < mixed)" ]'
+            ok "$f when the reader leaves, $p threads" '[ "$("$bin" -dc -p$p $f 2>/dev/null | head -c 9 | sum)" = "$(head -c 9 mixed | sum)" ]'
+            [ ! -e /dev/full ] || ok "$f with no room, $p threads" \
+                'said=$("$bin" -dc -p$p $f 2>&1 >/dev/full); [ $? = 1 ] && [ "$(echo "$said" | grep -c "write: No space")" = 1 ]'
+        done
+        for f in bad-m.gz bad-m.zst cut-m.gz cut-m.zst; do
+            "$bin" -dc -p$p $f > "$f.$p" 2> "$f.$p.said"
+            status=$?
+            ok "$f fails, $p threads" '[ $status = 1 ]'
+            ok "$f gives the same data and message, $p threads" 'cmp -s $f.1 $f.$p && cmp -s $f.1.said $f.$p.said && [ -s $f.1.said ]'
+        done
+    done
+    echo "$checks $fails" > "$dir/.count.$1"
+}
+
 # Files in place.
 in_place() {
     mkdir work && cd work
@@ -119,10 +146,10 @@ in_place() {
 }
 
 n=0
-for part in round_trips reads_theirs odd_streams in_place; do n=$((n + 1)); $part $n & done
+for part in round_trips reads_theirs odd_streams writing in_place; do n=$((n + 1)); $part $n & done
 wait
 checks=0
-for i in 1 2 3 4; do
+for i in 1 2 3 4 5; do
     read -r c f < ".count.$i" || { echo "part $i didn't finish"; f=1; c=0; }
     checks=$((checks + c)); fails=$((fails + f))
 done
