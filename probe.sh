@@ -1,9 +1,20 @@
-F=bench/corpus/silesia.tar; M=/dev/shm
+F=bench/corpus/silesia.tar; M=/dev/shm; Z=src/zstd/finder.blood
 lscpu | grep -E "Model name|L2|L3"
-P=$(find /usr/lib /usr/bin -name perf -type f 2>/dev/null | head -1)
-who() { $P record -q -F 9999 -e cpu-clock -o $M/p "$@" > $M/out 2>$M/err; $P script -i $M/p -F tid,ip,sym --show-mmap-events 2>/dev/null > $M/script; }
-who build/bgzip -z -c -9 -p1 $F; echo "=== -9"; python3 count.py build/bgzip < $M/script | cut -c1-90; for f in search_1 Finder.enter; do python3 hot.py build/bgzip $f < $M/script; done
-who build/bgzip -z -c -3 -p1 $F; echo "=== -3"; python3 count.py build/bgzip < $M/script | cut -c1-90; python3 hot.py build/bgzip parse_double < $M/script
-cp bench/rivals/zstd build/zstd
-who build/zstd -qc --single-thread -9 $F; echo "=== zstd -9"; python3 count.py build/zstd < $M/script | cut -c1-90; f=$(nm build/zstd | grep -o "ZSTD_RowFindBestMatch_noDict_5_4\|ZSTD_compressBlock_lazy2_row" | head -1); for f in $(nm build/zstd | awk '{print $3}' | grep -E "RowFindBestMatch.*5_4|compressBlock_lazy2_row$"); do python3 hot.py build/zstd $f < $M/script | head -400; done
-who build/zstd -qc --single-thread -3 $F; echo "=== zstd -3"; python3 count.py build/zstd < $M/script | cut -c1-90; python3 hot.py build/zstd ZSTD_compressBlock_doubleFast < $M/script | head -900
+cp build/bgzip build/head
+bash variant.sh ring 's = open("new_finder.txt").read()' $Z
+bash variant.sh ring16 's = open("new_finder.txt").read().replace("[u32; 8]", "[u32; 16]").replace("hashes: [0; 8]", "hashes: [0; 16]").replace("AHEAD: u64 = 8", "AHEAD: u64 = 16")' $Z
+bash variant.sh long 's = s.replace("if ip - old_long <= window && std.bytes.load_u64_le(data, old_long) == word {", "if std.bytes.load_u64_le(data, old_long) == word && ip - old_long <= window {")' $Z
+cp bench/rivals/zstd build/zstd; ls build
+race() { w=$1; shift; for r in 1 2 3 4 5; do for b in "$@"; do
+  if [ $b = zstd ]; then x="build/zstd -qc $w"; else x="build/$b -z -c $w"; fi
+  [[ "$w" == *T1* ]] && [ $b = zstd ] && x="${x/-T1/--single-thread}"; [ $b != zstd ] && x="${x/-T1/-p1}"; x="${x/ -T0/}"; [ $b = zstd ] && [[ "$w" == *T0* ]] && x="$x -T0"
+  /usr/bin/time -f "%e %U %S" $x $F > $M/out 2>$M/err; echo "$b $(tail -1 $M/err) $(stat -c %s $M/out)"; done; done | python3 best.py "$w"; }
+race "-9 -T1" head ring ring16 zstd
+race "-6 -T1" head ring ring16 zstd
+race "-12 -T1" head ring ring16 zstd
+race "-9 -T0" head ring ring16 zstd
+race "-6 -T0" head ring ring16 zstd
+race "-3 -T1" head ring long zstd
+race "-1 -T1" head ring zstd
+race "-3 -T0" head ring long zstd
+race "-1 -T0" head ring zstd
