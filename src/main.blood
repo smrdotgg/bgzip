@@ -1,0 +1,22 @@
+namespace bgzip
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error } {
+    let input = std.sys.Fs.read(std.os.args()[0])?
+    let .Some(h) = bgzip.gzip.parse_header(input)? else { return }
+    let d = bgzip.inflate.Decoder.new()
+    let out = std.Vec.zeroed_u8(32768 + 524288)
+    let at = h.len
+    let pos: u64 = 0
+    let from: u64 = 0
+    let crc: u32 = 0
+    loop {
+        let st = d.run(input, mut at, true, mut out, mut pos, 0)?
+        crc = std.hash.crc32_from(crc, out[from..pos])
+        if st is .Done { break }
+        let keep = std.num.min<u64>(pos, 32768)
+        out.copy_within(0, pos - keep, keep)
+        pos = keep
+        from = keep
+    }
+    std.sys.Stdio.eprintln("crc $crc want ${std.bytes.load_u32_le(input, at)}")
+}

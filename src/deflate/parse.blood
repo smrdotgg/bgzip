@@ -1,0 +1,427 @@
+/// Match finding and parsing: turning input bytes into literals and matches.
+namespace bgzip.deflate
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4_of(word: u32, bits: u64) -> u64 { ((word * 0x1E35_A7BD) >> (32 - bits).to_u32()).to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3_of(word: u32) -> u64 { (((word & 0xff_ffff) * 0x1E35_A7BD) >> (32 - HASH3_BITS).to_u32()).to_u64() }
+
+/// How many bytes match at `a` and `b` (`b < a`), up to `max`. The first `known` already do.
+@inline(always)
+@overflow(wrap)
+priv fn match_length(data: [u8], a: u64, b: u64, known: u64, max: u64) -> u64 {
+    let n = known
+    let len = data.len()
+    while n + 8 <= max && a + n + 8 <= len {
+        let diff = std.bytes.load_u64_le(data, a + n) ^ std.bytes.load_u64_le(data, b + n)
+        if diff != 0 { return n + (diff.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while n < max && data[a + n] == data[b + n] { n += 1 }
+    n
+}
+
+@derive(Copy)
+priv struct Match { length: u64, distance: u64 }
+
+/// The hash chains, borrowed out of an `Encoder` for one job.
+@derive(Copy)
+priv struct Limits { depth: u64, nice: u64, max: u64 }
+
+/// Enter `pos` into the chains and look for a match longer than `best`, nearest first. Returns
+/// a match of length `best` when there is none.
+@inline(always)
+@overflow(wrap)
+priv fn chain_search(
+    data: [u8], pos: u64, bias: u32, mut hash3: [u32], mut hash4: [u32], mut chain: [u16],
+    best: u64, limits: Limits,
+) -> Match {
+    let found = Match { length: best, distance: 0 }
+    if hash3.len() < HASH3_SIZE || hash4.len() < HASH4_SIZE || chain.len() < WINDOW { return found }
+    if limits.max < 5 || data.len() < 8 || pos > data.len() - 5 { return found }
+    let word = std.bytes.load_u32_le(data, pos)
+    let here = pos.to_u32() + bias
+    let h3 = hash3_of(word) & (HASH3_SIZE - 1)
+    let h4 = hash4_of(word, HASH4_BITS) & (HASH4_SIZE - 1)
+    let near3 = (here - hash3[h3]).to_u64()
+    let dist = (here - hash4[h4]).to_u64()
+    hash3[h3] = here
+    hash4[h4] = here
+    chain[pos & (WINDOW - 1)] = std.num.min(dist, 65_535).to_u16()
+
+    if best < 3 && near3 <= WINDOW && near3 <= pos {
+        if ((std.bytes.load_u32_le(data, pos - near3) ^ word) & 0xff_ffff) == 0 {
+            found = Match { length: 3, distance: near3 }
+        }
+    }
+    let depth = limits.depth
+    while dist <= WINDOW && dist <= pos && depth > 0 {
+        let at = pos - dist
+        let tail = found.length - 3
+        // Check the byte that would make this match longer before anything else.
+        if std.bytes.load_u32_le(data, at) == word
+            && (found.length < 4 || std.bytes.load_u32_le(data, at + tail) == std.bytes.load_u32_le(data, pos + tail))
+        {
+            let n = match_length(data, pos, at, 4, limits.max)
+            if n > found.length {
+                found = Match { length: n, distance: dist }
+                if n >= limits.nice { break }
+            }
+        }
+        dist += chain[at & (WINDOW - 1)].to_u64()
+        depth -= 1
+    }
+    found
+}
+
+/// Enter `count` positions from `from` on without searching.
+@inline(always)
+@overflow(wrap)
+priv fn chain_insert(
+    data: [u8], from: u64, count: u64, bias: u32, mut hash3: [u32], mut hash4: [u32], mut chain: [u16],
+) {
+    if hash3.len() < HASH3_SIZE || hash4.len() < HASH4_SIZE || chain.len() < WINDOW { return }
+    if data.len() < 8 { return }
+    let stop = std.num.min(from + count, data.len() - 4)
+    let pos = from
+    while pos < stop {
+        let word = std.bytes.load_u32_le(data, pos)
+        let here = pos.to_u32() + bias
+        let h3 = hash3_of(word) & (HASH3_SIZE - 1)
+        let h4 = hash4_of(word, HASH4_BITS) & (HASH4_SIZE - 1)
+        chain[pos & (WINDOW - 1)] = std.num.min((here - hash4[h4]).to_u64(), 65_535).to_u16()
+        hash3[h3] = here
+        hash4[h4] = here
+        pos += 1
+    }
+}
+
+/// Watches the mix of literals and matches to decide where a new block, with new codes, pays.
+/// Ten kinds of observation: eight classes of literal, short matches and long ones.
+priv struct Split {
+    fresh: [u32; 16]
+    settled: [u32; 16]
+    fresh_count: u32
+    settled_count: u32
+}
+
+priv fn Split.new() -> Split {
+    Split { fresh: [0; 16], settled: [0; 16], fresh_count: 0, settled_count: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Split.literal(mut s: Split, byte: u8) {
+    s.fresh[(((byte >> 5) & 6) | (byte & 1)).to_u64()] += 1
+    s.fresh_count += 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Split.match_of(mut s: Split, length: u64) {
+    s.fresh[8 + (if length >= 9 { 1u64 } else { 0u64 })] += 1
+    s.fresh_count += 1
+}
+
+/// Whether the block should end after `length` bytes, asked every 512 observations.
+@inline(always)
+priv fn Split.should_end(mut s: Split, length: u64, left: u64) -> bool {
+    if s.fresh_count < 512 || length < MIN_BLOCK || left < MIN_BLOCK { return false }
+    s.compare(length)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Split.compare(mut s: Split, length: u64) -> bool {
+    if s.settled_count > 0 {
+        let drift: u64 = 0
+        for i in 0..10u64 {
+            let expected = s.settled[i].to_u64() * s.fresh_count.to_u64()
+            let actual = s.fresh[i].to_u64() * s.settled_count.to_u64()
+            drift += if actual > expected { actual - expected } else { expected - actual }
+        }
+        let items = (s.settled_count + s.fresh_count).to_u64()
+        let cutoff = s.fresh_count.to_u64() * 200 / 512 * s.settled_count.to_u64()
+        if length < 10_000 && items < 8_192 { cutoff += cutoff * (8_192 - items) / 8_192 }
+        if drift + (length / 4_096) * s.settled_count.to_u64() >= cutoff { return true }
+    }
+    for i in 0..10u64 {
+        s.settled[i] += s.fresh[i]
+        s.fresh[i] = 0
+    }
+    s.settled_count += s.fresh_count
+    s.fresh_count = 0
+    false
+}
+
+/// The shortest match worth taking in data that uses `literals` distinct bytes: when few bytes
+/// are in use a literal costs little, so short matches lose.
+priv fn min_match_for(literals: u64, depth: u64) -> u64 {
+    let n: u64 = if literals >= 80 { 3 } else if literals >= 45 { 4 } else if literals >= 16 { 5 }
+        else if literals >= 10 { 6 } else if literals >= 8 { 7 } else if literals >= 6 { 8 } else { 9 }
+    if depth < 5 { std.num.min<u64>(n, 4) } else if depth < 10 { std.num.min<u64>(n, 5) } else if depth < 16 { std.num.min<u64>(n, 7) } else { n }
+}
+
+priv fn sample_min_match(data: [u8], start: u64, depth: u64) -> u64 {
+    if data.len() - start < 512 { return 3 }
+    let seen = [false; 256]
+    let n: u64 = 0
+    for i in start..start + std.num.min<u64>(data.len() - start, 4_096) {
+        let b = data[i].to_u64()
+        if !seen[b] { seen[b] = true; n += 1 }
+    }
+    min_match_for(n, depth)
+}
+
+/// The same choice from the last block's literal counts, ignoring bytes too rare to matter.
+priv fn learned_min_match(freqs: [u32], depth: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..256u64 { total += freqs[i].to_u64() }
+    let cutoff = total >> 10
+    let n: u64 = 0
+    for i in 0..256u64 { if freqs[i].to_u64() > cutoff { n += 1 } }
+    min_match_for(n, depth)
+}
+
+@inline(always)
+priv fn block_end(start: u64, end: u64, soft_max: u64) -> u64 {
+    if end - start < soft_max + MIN_BLOCK { end } else { start + soft_max }
+}
+
+/// How much better a match at a later position is, in quarter bytes: length first, then a
+/// closer distance.
+@inline(always)
+@overflow(wrap)
+priv fn gain(now: Match, later: Match) -> i64 {
+    4 * (later.length.to_i64() - now.length.to_i64())
+        + later.distance.leading_zeros().to_i64() - now.distance.leading_zeros().to_i64()
+}
+
+/// Take the longest match at each position.
+@overflow(wrap)
+priv fn compress_greedy(mut e: Encoder, data: [u8], start: u64, last: bool, mut b: bgzip.bits.Writer, mut out: [u8]) {
+    let end = data.len()
+    let bias = e.bias
+    let depth = e.params.depth
+    let hash3 = e.hash3.view_of_mut()
+    let hash4 = e.hash4.view_of_mut()
+    let chain = e.chain.view_of_mut()
+    let min_len = sample_min_match(data, start, depth)
+    let pos = start
+    {
+        let from = start - std.num.min(start, WINDOW)
+        chain_insert(data, from, start - from, bias, mut hash3, mut hash4, mut chain)
+    }
+    while pos < end {
+        let begin = pos
+        let stop = block_end(pos, end, SOFT_MAX_BLOCK)
+        let split = Split.new()
+        let run: u64 = 0
+        let n: u64 = 0
+        while pos < stop && n < MAX_SEQS {
+            let max = std.num.min(MAX_MATCH, end - pos)
+            let m = chain_search(
+                data, pos, bias, mut hash3, mut hash4, mut chain, min_len - 1,
+                Limits { depth, nice: std.num.min(e.params.nice, max), max },
+            )
+            if m.length >= min_len && (m.length > 3 || m.distance <= 4_096) {
+                e.block.seqs[n] = pack_seq(run, m.length, m.distance)
+                n += 1
+                run = 0
+                split.match_of(m.length)
+                chain_insert(data, pos + 1, m.length - 1, bias, mut hash3, mut hash4, mut chain)
+                pos += m.length
+            } else {
+                split.literal(data[pos])
+                run += 1
+                pos += 1
+            }
+            if split.should_end(pos - begin, end - pos) { break }
+        }
+        e.block.count = n
+        e.block.tail = run
+        write_block(mut e.block, data, begin, pos, last && pos == end, mut b, mut out)
+        min_len = learned_min_match(e.block.codes.lit_freq, depth)
+    }
+}
+
+/// Before taking a match, look for a better one a byte later (and with `twice`, two bytes later).
+@overflow(wrap)
+priv fn compress_lazy(
+    mut e: Encoder, data: [u8], start: u64, last: bool, twice: bool, mut b: bgzip.bits.Writer, mut out: [u8],
+) {
+    let end = data.len()
+    let bias = e.bias
+    let depth = e.params.depth
+    let nice = e.params.nice
+    let hash3 = e.hash3.view_of_mut()
+    let hash4 = e.hash4.view_of_mut()
+    let chain = e.chain.view_of_mut()
+    let min_len = sample_min_match(data, start, depth)
+    let pos = start
+    {
+        let from = start - std.num.min(start, WINDOW)
+        chain_insert(data, from, start - from, bias, mut hash3, mut hash4, mut chain)
+    }
+    while pos < end {
+        let begin = pos
+        let stop = block_end(pos, end, SOFT_MAX_BLOCK)
+        let split = Split.new()
+        let run: u64 = 0
+        let n: u64 = 0
+        while pos < stop && n < MAX_SEQS {
+            let max = std.num.min(MAX_MATCH, end - pos)
+            let m = chain_search(
+                data, pos, bias, mut hash3, mut hash4, mut chain, min_len - 1,
+                Limits { depth, nice: std.num.min(nice, max), max },
+            )
+            if m.length < min_len || (m.length == 3 && m.distance > 8_192) {
+                split.literal(data[pos])
+                run += 1
+                pos += 1
+                if split.should_end(pos - begin, end - pos) { break }
+                continue
+            }
+            // `searched` counts the positions from `pos` on that are already in the chains.
+            let searched: u64 = 1
+            while m.length < nice && m.length < end - pos {
+                max = std.num.min(MAX_MATCH, end - pos - 1)
+                let later = chain_search(
+                    data, pos + 1, bias, mut hash3, mut hash4, mut chain, m.length - 1,
+                    Limits { depth: depth >> 1, nice: std.num.min(nice, max), max },
+                )
+                searched = 2
+                if later.length >= m.length && gain(m, later) > 2 {
+                    split.literal(data[pos])
+                    run += 1
+                    pos += 1
+                    m = later
+                    searched = 1
+                    continue
+                }
+                if !twice || m.length >= end - pos - 1 { break }
+                max = std.num.min(MAX_MATCH, end - pos - 2)
+                later = chain_search(
+                    data, pos + 2, bias, mut hash3, mut hash4, mut chain, m.length - 1,
+                    Limits { depth: depth >> 2, nice: std.num.min(nice, max), max },
+                )
+                searched = 3
+                if later.length >= m.length && gain(m, later) > 6 {
+                    split.literal(data[pos])
+                    split.literal(data[pos + 1])
+                    run += 2
+                    pos += 2
+                    m = later
+                    searched = 1
+                    continue
+                }
+                break
+            }
+            e.block.seqs[n] = pack_seq(run, m.length, m.distance)
+            n += 1
+            run = 0
+            split.match_of(m.length)
+            if m.length > searched {
+                chain_insert(
+                    data, pos + searched, m.length - searched, bias,
+                    mut hash3, mut hash4, mut chain,
+                )
+            }
+            pos += m.length
+            if split.should_end(pos - begin, end - pos) { break }
+        }
+        e.block.count = n
+        e.block.tail = run
+        write_block(mut e.block, data, begin, pos, last && pos == end, mut b, mut out)
+        min_len = learned_min_match(e.block.codes.lit_freq, depth)
+    }
+}
+
+/// Two candidates per hash, first good match wins, and longer strides through data that isn't
+/// matching.
+@overflow(wrap)
+priv fn compress_fast(mut e: Encoder, data: [u8], start: u64, last: bool, mut b: bgzip.bits.Writer, mut out: [u8]) {
+    let end = data.len()
+    let bias = e.bias
+    let hash4 = e.hash4.view_of_mut()
+    if start > 0 && end >= 8 {
+        let at = start - std.num.min(start, WINDOW)
+        while at + 4 <= start {
+            let h = hash4_of(std.bytes.load_u32_le(data, at), FAST_BITS) & (HASH3_SIZE - 1)
+            hash4[h * 2 + 1] = hash4[h * 2]
+            hash4[h * 2] = at.to_u32() + bias
+            at += 1
+        }
+    }
+    let pos = start
+    while pos < end {
+        let begin = pos
+        let stop = block_end(pos, end, FAST_MAX_BLOCK)
+        let seqs = e.block.seqs.view_of_mut()
+        let (at, n, run) = fast_block(data, pos, stop, bias, e.params.nice, mut hash4, mut seqs)
+        pos = at
+        e.block.count = n
+        e.block.tail = run
+        write_block(mut e.block, data, begin, pos, last && pos == end, mut b, mut out)
+    }
+}
+
+/// Parse from `start` to `stop`, or a match past it. Returns where parsing stopped, how many
+/// sequences it wrote and how many literals trail them.
+@inline(never)
+@overflow(wrap)
+priv fn fast_block(
+    data: [u8], start: u64, stop: u64, bias: u32, nice: u64, mut table: [u32], mut seqs: [u64],
+) -> (u64, u64, u64) {
+    let end = data.len()
+    let pos = start
+    let run_from = start
+    let n: u64 = 0
+    if table.len() < HASH4_SIZE || end < 16 { return (stop, 0, stop - start) }
+    let safe = end - 16
+    while pos < stop && pos <= safe {
+        let word = std.bytes.load_u32_le(data, pos)
+        let here = pos.to_u32() + bias
+        let h = hash4_of(word, FAST_BITS) & (HASH3_SIZE - 1)
+        let near = (here - table[h * 2]).to_u64()
+        let far = (here - table[h * 2 + 1]).to_u64()
+        table[h * 2 + 1] = table[h * 2]
+        table[h * 2] = here
+        let length: u64 = 0
+        let distance: u64 = 0
+        let max = std.num.min(MAX_MATCH, end - pos)
+        if near <= WINDOW && near <= pos {
+            if std.bytes.load_u32_le(data, pos - near) == word {
+                length = match_length(data, pos, pos - near, 4, max)
+                distance = near
+            }
+            if length < nice && far <= WINDOW && far <= pos && std.bytes.load_u32_le(data, pos - far) == word {
+                let other = match_length(data, pos, pos - far, 4, max)
+                if other > length { length = other; distance = far }
+            }
+        }
+        if length == 0 {
+            pos += 1 + ((pos - run_from) >> 6)
+            continue
+        }
+        seqs[n] = pack_seq(pos - run_from, length, distance)
+        n += 1
+        let next = pos + length
+        pos += 1
+        while pos < next && pos <= safe {
+            let hh = hash4_of(std.bytes.load_u32_le(data, pos), FAST_BITS) & (HASH3_SIZE - 1)
+            table[hh * 2 + 1] = table[hh * 2]
+            table[hh * 2] = pos.to_u32() + bias
+            pos += 1
+        }
+        pos = next
+        run_from = next
+    }
+    if pos < stop || pos > end { pos = stop }
+    if run_from > stop { return (run_from, n, 0) }
+    pos = std.num.min(pos, end)
+    (pos, n, pos - run_from)
+}

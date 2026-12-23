@@ -1,0 +1,8 @@
+/// `bgzip`: gzip and Zstandard in pure Blood. `std.os.Libc` is only used for system calls.
+Package {
+    name: "bgzip"
+    version: "0.1.0"
+    src: "."
+    entry: "bgzip.main"
+    ffi: Ffi {}
+}
