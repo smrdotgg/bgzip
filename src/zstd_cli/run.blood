@@ -8,6 +8,7 @@ priv struct Run {
     watch: Option<view std.sys.SignalWatcher>
     /// How many files there are, and how many went well.
     files: u64
+    done: u64 = 0
     good: u64 = 0
     failed: bool = false
     packed: u64 = 0
@@ -95,7 +96,8 @@ pub fn run(mut a: Args) -> u8 needs { bgzip.files.System } {
         note(a, 1, "stdout is a console, aborting")
         return 1
     }
-    if a.to_stdout && a.loud == 2 && !(a.mode is .Test) { a.loud = 1 }
+    if a.to_stdout && a.loud == 2 && !(a.mode is .Test) && a.progress != .Some(true) { a.loud = 1 }
+    if a.progress is .None { a.progress = .Some(std.sys.Stdio.is_tty(2)) }
     let tuned = a.window_log == 0 || (a.window_log >= 10 && a.window_log <= 31)
     if a.mode is .Compress {
         if !tuned || a.bad_tuning { return refuse(a) }
@@ -228,6 +230,7 @@ priv fn Run.all(mut r: Run) needs { bgzip.files.System } {
     }
     for path in r.a.files {
         try { r.one(path, single)? } catch { p => r.report(p) }
+        r.done += 1
         if r.fatal is .Some(_) || r.stopped is .Some(_) { break }
     }
     if single is .Some(t) { let _ = try r.finish(t, .None, r.good > 0) }
@@ -257,15 +260,10 @@ priv fn Run.report(mut r: Run, p: Problem) needs { std.sys.Host } {
     if p.text.len() > 0 { tell(r.a, p.loud, p.text) }
 }
 
-/// `n` bytes in a readable unit, at least six wide and with `unit` for the unit.
+/// `n` bytes for people, unless they want to know exactly.
 priv fn size(a: Args, n: u64, unit: u64) -> str {
-    let units = [" B", " KiB", " MiB", " GiB", " TiB", " PiB", " EiB"]
-    let k: u64 = 0
-    if a.loud <= 3 { while k < 6 && (n >> (10 * (k + 1))) > 0 { k += 1 } }
-    let one = 1u64 << (10 * k)
-    // Three digits, or all there are.
-    let digits: u64 = if n % one == 0 || n / one >= 100 { 0 } else if n / one >= 10 { 1 } else if n > one { 2 } else { 3 }
-    "${bgzip.terminal.right(if k == 0 { "$n" } else { bgzip.terminal.ratio(n, one, digits) }, 6)}${bgzip.terminal.right(units[k], unit)}"
+    if a.loud <= 3 { return bgzip.terminal.size(n, unit) }
+    "${bgzip.terminal.right("$n", 6)}${bgzip.terminal.right(" B", unit)}"
 }
 
 /// Suffixes of files that `-d` takes, and what replaces them. `--exclude-compressed` passes over these.
@@ -461,7 +459,9 @@ priv fn writing(e: std.os.Errno) -> Problem {
 
 /// Compress or uncompress. Returns the sizes of the compressed and the plain data.
 priv fn Run.transfer(mut r: Run, s: Source, t: Target) -> (u64, u64) needs { bgzip.files.System } fails { Problem } {
-    let output = bgzip.stream.Output.new(t.fd, r.watch)
+    let output = bgzip.stream.Output.new(t.fd, r.watch, r.meter(s))
+    if r.a.sparse == .Some(true) && r.a.mode is .Decompress { output.make_holes() }
+    defer if output.spoke { bgzip.terminal.say(bgzip.terminal.about([], bgzip.stream.wiped())) }
     let threads = if r.a.threads == 0 { std.tasks.Tasks.width() } else { r.a.threads }
     let size: Option<u64> = .None
     if s.st is .Some(st) && bgzip.disk.kind(st) == bgzip.disk.FILE && std.sys.stat_size(st) > 0 { size = .Some(std.sys.stat_size(st).to_u64()) }
@@ -501,6 +501,18 @@ priv fn Run.transfer(mut r: Run, s: Source, t: Target) -> (u64, u64) needs { bgz
 }
 
 priv fn short_header(s: Source) -> Problem { Problem { text: around("zstd: ", s.path, ": unknown header ") } }
+
+/// How to tell about progress with `s`, if anyone wants to know.
+priv fn Run.meter(r: Run, s: Source) -> Option<bgzip.stream.Meter> {
+    if r.a.progress != .Some(true) || r.a.loud < 2 { return .None }
+    let packing = r.a.mode is .Compress
+    let many = if r.files < 2 { "" } else {
+        "${if packing { "Compress" } else { "Decompress" }}: ${bgzip.terminal.right("${r.done + 1}", 2)}/${bgzip.terminal.right("${r.files}", 2)} files. Current: "
+    }
+    let before = std.bytes.of_str(many)
+    if !packing || r.files > 1 { before.append_copy(s.path.clone()); before.push(' ') }
+    .Some(bgzip.stream.Meter { before, packing, of: if s.st is .Some(st) && bgzip.disk.kind(st) == bgzip.disk.FILE { .Some(std.sys.stat_size(st).to_u64()) } else { .None } })
+}
 
 /// Our level for zstd's.
 priv fn Run.level(r: Run) -> u64 {

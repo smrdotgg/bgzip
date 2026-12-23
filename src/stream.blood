@@ -104,10 +104,26 @@ pub fn Input.fill(mut i: Input, mut into: [u8]) -> u64 needs { std.os.Libc } fai
     n
 }
 
+/// A descriptor to write to.
+@derive(Copy)
+priv struct Sink {
+    fd: i32
+    /// Whether to leave out pages of zeros, which then read as zeros but take no space, and where
+    /// the file ends.
+    holes: bool
+    at: u64
+}
+
 /// Where output goes. Without a descriptor it is only counted.
 pub struct Output {
-    priv fd: Option<i32>
+    priv sink: Option<Sink>
     pub total: u64
+    /// How much input it took so far, for whoever watches.
+    pub read: u64
+    /// What to say about that and when to say it next, by the clock. Nothing is said before `FIRST_WORD`.
+    priv meter: Option<Meter>
+    priv next: u64
+    pub spoke: bool
     /// The way to the thread that writes, if there is one.
     priv pipe: Option<Pipe>
     /// Signals to stop for.
@@ -124,8 +140,36 @@ priv struct Piece { data: Vec<u8>, len: u64 }
 priv const PIECE: u64 = 393_216
 priv const PIECES: u64 = 3
 
-pub fn Output.new(fd: Option<i32>, watch: Option<view std.sys.SignalWatcher>) -> Output {
-    Output { fd, total: 0, pipe: .None, watch }
+/// A line on standard error that tells how far things are.
+pub struct Meter {
+    pub before: Vec<u8>
+    pub packing: bool
+    /// The size of the input, if it's known.
+    pub of: Option<u64>
+}
+
+/// Nanoseconds until the first word on progress, and between any two.
+priv const FIRST_WORD: u64 = 300_000_000
+priv const NEXT_WORD: u64 = 160_000_000
+
+pub fn Output.new(fd: Option<i32>, watch: Option<view std.sys.SignalWatcher>, meter: Option<Meter>) -> Output {
+    Output {
+        sink: if fd is .Some(n) { .Some(Sink { fd: n, holes: false, at: 0 }) } else { .None },
+        total: 0, read: 0, meter: meter.clone(), next: std.perf.now_ns() + FIRST_WORD, spoke: false, pipe: .None, watch,
+    }
+}
+
+/// Leave holes for zeros from here on, if the output is a file we're at the end of.
+pub fn Output.make_holes(mut o: Output) needs { std.os.Libc } {
+    let .Some(sink) = o.sink else { return }
+    let file = std.os.from_raw(sink.fd)
+    try {
+        let here = file.lseek(0, std.os.SEEK_CUR)?
+        let end = file.lseek(0, std.os.SEEK_END)?
+        // A file opened to be appended to starts at 0 but writes at its end.
+        if here == end { o.sink = .Some(Sink { fd: sink.fd, holes: true, at: end }) } else { let _ = file.lseek(here.to_i64(), std.os.SEEK_SET)? }
+    } catch { _ => {} }
+    let _ = std.os.into_raw(move file)
 }
 
 pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
@@ -136,9 +180,73 @@ pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc, std.sys.Sign
     o.total += data.len()
     if o.pipe is .Some(p) {
         p.put(data)?
-    } else if o.fd is .Some(fd) {
-        write_all(fd, data)?
+    } else if o.sink is .Some(sink) {
+        sink.put(data)?
+        o.sink = .Some(sink)
     }
+    if o.meter is .Some(m) {
+        let now = std.perf.now_ns()
+        if now >= o.next {
+            o.next = now + NEXT_WORD
+            o.spoke = true
+            let _ = try write_all(2, m.line(o.read, o.total))
+        }
+    }
+}
+
+/// What takes the line away again.
+pub fn wiped() -> str { "\r${bgzip.terminal.right("", 79)}\r" }
+
+priv fn Meter.line(m: Meter, read: u64, written: u64) -> Vec<u8> {
+    let line = std.bytes.of_str(wiped())
+    line.append_copy(m.before.clone())
+    if m.packing {
+        let of = if m.of is .Some(n) { " / ${bgzip.terminal.size(n, 0)}" } else { "" }
+        line.append_copy(std.bytes.of_str("Read: ${bgzip.terminal.size(read, 0)}$of ==> ${bgzip.terminal.ratio(written * 100, std.num.max<u64>(read, 1), 0)}%"))
+    } else {
+        line.append_copy(std.bytes.of_str(": ${bgzip.terminal.size(written, 0)}...    "))
+    }
+    line
+}
+
+priv const PAGE: u64 = 4_096
+
+/// Write `data`, or leave a hole where it has whole pages of zeros.
+priv fn Sink.put(mut s: Sink, data: [u8]) needs { std.os.Libc } fails { Fault } {
+    if !s.holes { return write_all(s.fd, data)? }
+    // `data[from..at]` is still to be written.
+    let from: u64 = 0
+    let at = std.num.min<u64>((PAGE - (s.at & (PAGE - 1))) & (PAGE - 1), data.len())
+    while at + PAGE <= data.len() {
+        let end = at
+        while end + PAGE <= data.len() && is_zero(data[end..end + PAGE]) { end += PAGE }
+        if end == at { at += PAGE; continue }
+        write_all(s.fd, data[from..at])?
+        s.at += at - from
+        let file = std.os.from_raw(s.fd)
+        let left_out = try { std.os.ftruncate(mut file, s.at + end - at)?; file.lseek(0, std.os.SEEK_END)?; true } catch { _ => false }
+        let _ = std.os.into_raw(move file)
+        if !left_out {
+            // Not a file that can have holes.
+            s.holes = false
+            return write_all(s.fd, data[at..data.len()])?
+        }
+        s.at += end - at
+        from = end
+        at = end
+    }
+    write_all(s.fd, data[from..data.len()])?
+    s.at += data.len() - from
+}
+
+@overflow(wrap)
+priv fn is_zero(page: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 8 <= page.len() {
+        if std.bytes.load_u64_le(page, at) != 0 { return false }
+        at += 8
+    }
+    true
 }
 
 priv fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { Fault } {
@@ -169,12 +277,13 @@ priv fn Pipe.put(p: Pipe, data: [u8]) fails { Fault } {
 
 /// Write what comes through `full` until it's closed.
 priv fn write_pieces(
-    fd: i32, full: std.sync.Channel<Piece>, spare: std.sync.Channel<Piece>,
+    given: Sink, full: std.sync.Channel<Piece>, spare: std.sync.Channel<Piece>,
 ) needs { std.os.Libc } fails { Fault } {
     defer spare.close()
+    let sink = given
     loop {
         let piece = try { full.recv()? } catch { _ => return }
-        write_all(fd, piece.data.view_of()[0..piece.len])?
+        sink.put(piece.data.view_of()[0..piece.len])?
         let _ = spare.send(move piece)
     }
 }

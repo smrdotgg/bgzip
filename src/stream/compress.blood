@@ -221,6 +221,7 @@ pub fn compress(
         let coder = new_coder(plan)
         loop {
             encode(mut coder, mut first, options.dictionary)
+            output.read = feed.total
             output.write(first.out.view_of()[0..first.size])?
             if feed.ended { break }
             feed.fill(plan, options.checksum, mut input, mut first)?
@@ -306,6 +307,7 @@ priv fn pump(
         let slot = job.index % most
         waiting[slot] = .Some(move job)
         while std.Option.take(mut waiting[next % most]) is .Some(ready) {
+            output.read = feed.total
             output.write(ready.out.view_of()[0..ready.size])?
             spare.push(move ready)
             next += 1

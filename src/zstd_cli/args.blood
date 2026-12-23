@@ -43,6 +43,8 @@ pub struct Args {
     pub pause: bool = false
     pub rsyncable: bool = false
     pub sparse: Option<bool> = .None
+    /// Whether to tell how far it is. Without a word on that it depends on the terminal.
+    pub progress: Option<bool> = .None
     pub dictionary: Option<Vec<u8>> = .None
     /// Whether a frame says which dictionary it needs.
     pub dictionary_id: bool = true
@@ -278,6 +280,8 @@ priv fn Args.long(mut a: Args, name: str, value: Option<Vec<u8>>) fails { Usage 
         "no-content-size" => { a.content_size = false }
         "sparse" => { a.sparse = .Some(true) }
         "no-sparse" => { a.sparse = .Some(false) }
+        "progress" => { a.progress = .Some(true) }
+        "no-progress" => { a.progress = .Some(false) }
         "pass-through" => { a.pass_through = .Some(true) }
         "no-pass-through" => { a.pass_through = .Some(false) }
         "rsyncable" => { a.rsyncable = true }
@@ -309,7 +313,7 @@ priv fn Args.long(mut a: Args, name: str, value: Option<Vec<u8>>) fails { Usage 
             }
         }
         // How it works inside, or how it looks on a terminal. None of these change what comes out.
-        "progress" | "no-progress" | "asyncio" | "no-asyncio" | "priority" | "auto-threads"
+        "asyncio" | "no-asyncio" | "priority" | "auto-threads"
         | "row-match-finder" | "no-row-match-finder" | "compress-literals" | "no-compress-literals" | "mmap-dict" | "no-mmap-dict"
         | "block-size" | "size-hint" | "target-compressed-block-size" | "show-default-cparams" => {}
         "train" | "train-cover" | "train-fastcover" | "train-legacy" | "maxdict" | "dictID" => {
@@ -381,6 +385,7 @@ More options:
   -l, --list              list compressed files
   -v, --verbose           say more; may be repeated
   -q, --quiet             say less; twice hides errors too
+      --[no-]progress     tell how far it is (default on a terminal)
   -r                      work on the files in directories
       --filelist LIST     also take files from LIST, one per line
       --output-dir-flat DIR, --output-dir-mirror DIR
@@ -404,13 +409,13 @@ Compression:
 Uncompression:
   -M N, --memory=N        allow windows of up to N bytes (default 128MB)
       --no-check          don't verify checksums
-      --[no-]sparse       leave holes for zeros (default for files)
+      --sparse            leave holes in the output for zeros
 
 Timing:
   -b N, -e N              time levels from N (default 3) to N, in memory
   -i N                    for at least N seconds each (default 3)
 
-Accepted without effect: --adapt, --[no-]asyncio, --[no-]progress, --auto-threads, --priority, --zstd, -B,
+Accepted without effect: --adapt, --[no-]asyncio, --auto-threads, --priority, --zstd, -B,
 --[no-]row-match-finder, --[no-]compress-literals, --size-hint, --target-compressed-block-size.
 Not supported: --train, --format=xz, lzma or lz4.
 "

@@ -57,6 +57,8 @@ def snapshot(folder):
                 os.chmod(path, 0o600)       # some are left unreadable
                 data = open(path, "rb").read()
                 entry.append(content(data))
+                if info.st_size >= 1 << 20 and info.st_blocks * 512 < info.st_size / 2:
+                    entry.append("with holes")
             elif stat.S_ISLNK(info.st_mode):
                 entry.append(os.readlink(path))
             seen[os.path.relpath(path, folder)] = entry

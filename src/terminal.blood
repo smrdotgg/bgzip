@@ -37,6 +37,17 @@ pub fn ratio(a: u64, b: u64, digits: u64) -> str {
     decimal(whole * unit + ((a % b) * unit + b / 2) / b, digits)
 }
 
+/// `n` bytes in a readable unit, at least six wide and with `unit` for the unit.
+pub fn size(n: u64, unit: u64) -> str {
+    let units = [" B", " KiB", " MiB", " GiB", " TiB", " PiB", " EiB"]
+    let k: u64 = 0
+    while k < 6 && (n >> (10 * (k + 1))) > 0 { k += 1 }
+    let one = 1u64 << (10 * k)
+    // Three digits, or all there are.
+    let digits: u64 = if n % one == 0 || n / one >= 100 { 0 } else if n / one >= 10 { 1 } else if n > one { 2 } else { 3 }
+    "${right(if k == 0 { "$n" } else { ratio(n, one, digits) }, 6)}${right(units[k], unit)}"
+}
+
 /// Read a line from standard input and return its first byte.
 pub fn answer() -> Option<u8> needs { std.sys.Stdio } {
     let line = std.bytes.Bytes.new()

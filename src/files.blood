@@ -442,7 +442,7 @@ priv fn Sizes.percent(s: Sizes) -> str { percent(s.packed - s.overhead, s.plain)
 priv fn Run.transfer(
     mut r: Run, mut opened: Opened, from: Origin, to: Option<i32>, to_name: [u8],
 ) -> Sizes needs { System } fails { Problem } {
-    let output = bgzip.stream.Output.new(to, r.watch)
+    let output = bgzip.stream.Output.new(to, r.watch, .None)
     let threads = r.a.threads ?? std.tasks.Tasks.width()
     if r.a.mode is .Compress {
         let zstd = r.a.format is .Zstd

@@ -9,8 +9,9 @@ pub fn bench(a: Args) -> u8 needs { std.sys.Host } {
         }
         data.append_copy(one)
     }
-    if data.len() == 0 { note(a, 1, "zstd: nothing to time: -b needs a file "); return 1 }
-    let name = if a.files.len() == 1 { bgzip.disk.base_name(a.files[0]) } else { std.bytes.of_str(" ${a.files.len()} files") }
+    if a.files.len() == 0 { data = synthetic(10_000_000) }
+    if data.len() == 0 { note(a, 1, "zstd: nothing to time "); return 1 }
+    let name = if a.files.len() == 0 { std.bytes.of_str("Synthetic 50%") } else if a.files.len() == 1 { bgzip.disk.base_name(a.files[0]) } else { std.bytes.of_str(" ${a.files.len()} files") }
     let last = if a.bench_to is .Some(n) && n > a.level { n } else { a.level }
     for level in a.level..std.num.min<i64>(last, bgzip.zstd.MAX_LEVEL.to_i64()) + 1 {
         let t = try { bgzip.bench.zstd(data, std.num.max<i64>(level, 1).to_u64())? } catch { _ => { note(a, 1, "zstd: the round trip failed "); return 1 } }
@@ -23,4 +24,30 @@ pub fn bench(a: Args) -> u8 needs { std.sys.Host } {
         tell(a, 0, line)
     }
     0
+}
+
+/// Something to time without a file: half of it repeats what came before, and the rest favours some bytes.
+@overflow(wrap)
+priv fn synthetic(size: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(size)
+    let state: u64 = 0x2545_f491_4f6c_dd1d
+    let at: u64 = 0
+    let copying = false
+    while at < size {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let end = std.num.min<u64>(at + 4 + (state & 15), size)
+        let back = 1 + (state >> 8) % 65_536
+        let bits = state >> 24
+        while at < end {
+            // The lower of two random numbers comes up small more often.
+            let fresh = 32 + std.num.min<u64>(bits & 63, (bits >> 6) & 63)
+            out[at] = if copying && back <= at { out[at - back] } else { fresh.to_u8() }
+            bits = (bits >> 1) * 0x9e37_79b9 + at
+            at += 1
+        }
+        copying = !copying
+    }
+    out
 }

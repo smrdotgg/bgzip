@@ -48,17 +48,17 @@ priv fn list(a: Args) -> u8 needs { std.sys.Host, std.os.Libc } {
         sum.packed += l.packed
         sum.plain = if sum.plain is .Some(x) && l.plain is .Some(y) { .Some(x + y) } else { .None }
         sum.checked = sum.checked && l.checked
-        if a.loud >= 3 { details(l, mut text) } else { row(a, l, path, mut text) }
+        if a.loud >= 3 { details(l, mut text) } else { row(a, l, path, if l.checked { "XXH64" } else { " None" }, mut text) }
     }
     if a.files.len() > 1 && a.loud < 3 {
         text.push_str("----------------------------------------------------------------- \n")
-        row(a, sum, std.bytes.of_str("$count files"), mut text)
+        row(a, sum, std.bytes.of_str("$count files"), if sum.checked { "XXH64" } else { "     " }, mut text)
     }
     let _ = try std.sys.Stdio.write_out(text.view_of())
     if bad { 1 } else { 0 }
 }
 
-priv fn row(a: Args, l: Listing, name: [u8], mut text: std.bytes.Bytes) {
+priv fn row(a: Args, l: Listing, name: [u8], check: str, mut text: std.bytes.Bytes) {
     text.push_str("${bgzip.terminal.right("${l.frames + l.skipped}", 6)}  ${bgzip.terminal.right("${l.skipped}", 5)}  ${size(a, l.packed, 4)}  ")
     if l.plain is .Some(n) {
         let ratio = if l.packed == 0 { "0.000" } else { bgzip.terminal.ratio(n, l.packed, 3) }
@@ -66,7 +66,7 @@ priv fn row(a: Args, l: Listing, name: [u8], mut text: std.bytes.Bytes) {
     } else {
         text.push_str(bgzip.terminal.right("", 19))
     }
-    text.push_str("  ${if l.checked { "XXH64" } else { " None" }}  ")
+    text.push_str("  $check  ")
     text.push_bytes(name)
     text.push_str("\n")
 }
