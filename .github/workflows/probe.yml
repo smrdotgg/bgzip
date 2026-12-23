@@ -12,6 +12,9 @@ jobs:
       - uses: actions/cache/restore@v4
         with: {path: bench/corpus, key: silesia-1, fail-on-cache-miss: true}
       - run: sudo apt-get install -yq --no-install-recommends linux-tools-$(uname -r) || sudo apt-get install -yq linux-tools-generic
+      - uses: actions/cache/restore@v4
+        with: {path: bench/rivals, key: "rivals-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}"}
+      - run: bench/fetch.sh rivals
       - run: FLAGS=--symbols bench/build.sh
       - run: |
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
