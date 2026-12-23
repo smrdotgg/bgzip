@@ -48,9 +48,18 @@ pub fn Params.for_level(level: u64) -> Params {
 
 priv const HASH3_BITS: u64 = 15
 priv const HASH4_BITS: u64 = 16
-priv const FAST_BITS: u64 = 15
 priv const HASH3_SIZE: u64 = 32_768
 priv const HASH4_SIZE: u64 = 65_536
+/// Where each table starts in `Encoder.table` for the chained strategies: links first, then the
+/// two sets of hash heads. Sharing one array keeps one base pointer in the search loop.
+priv const HASH4: u64 = WINDOW
+priv const HASH3: u64 = WINDOW + HASH4_SIZE
+priv const CHAIN_TABLE: u64 = WINDOW + HASH4_SIZE + HASH3_SIZE
+
+/// The fast strategy keeps pairs of positions per hash instead.
+priv const FAST_BITS: u64 = 15
+priv const FAST_SIZE: u64 = 32_768
+priv const FAST_TABLE: u64 = FAST_SIZE * 2
 
 /// Sequences a block may hold, and how far past a full block a parser may still write.
 priv const MAX_SEQS: u64 = 50_000
@@ -118,15 +127,8 @@ priv fn make_len_slots() -> [u8; 512] {
 
 pub struct Encoder {
     priv params: Params
-    /// Added to every position stored in the hash tables. It grows with each job, so entries an
-    /// earlier job left look too far away to use and the tables need no clearing.
-    priv bias: u32
-    /// Newest position for each 3-byte hash.
-    priv hash3: Vec<u32>
-    /// Newest position for each 4-byte hash, or pairs of positions for the fast strategy.
-    priv hash4: Vec<u32>
-    /// For each position, how far back the previous one with the same hash is.
-    priv chain: Vec<u16>
+    /// Positions of earlier bytes, by hash. See `chain_search` and `fast_block`.
+    priv table: Vec<u32>
     priv block: Block
 }
 
@@ -151,13 +153,14 @@ priv struct Codes {
 
 pub fn Encoder.new(level: u64) -> Encoder {
     let params = Params.for_level(level)
-    let chained = !(params.strategy is .Fast | .Stored)
+    let size: u64 = match params.strategy {
+        .Stored => 0,
+        .Fast => FAST_TABLE,
+        _ => CHAIN_TABLE,
+    }
     Encoder {
         params,
-        bias: WINDOW.to_u32() + 1,
-        hash3: std.Vec.filled<u32>(if chained { HASH3_SIZE } else { 0 }, 0),
-        hash4: std.Vec.filled<u32>(HASH4_SIZE, 0),
-        chain: std.Vec.filled<u16>(if chained { WINDOW } else { 0 }, 0),
+        table: std.Vec.filled<u32>(size, 0),
         block: Block {
             seqs: std.Vec.filled<u64>(MAX_SEQS + SEQ_ROOM, 0),
             count: 0,
@@ -171,7 +174,7 @@ pub fn Encoder.new(level: u64) -> Encoder {
 }
 
 /// Compress `data[start..end]` into `out` and return the bytes written. Matches may reach into
-/// the 32 KiB before `start`. `out` needs `bound(end - start)` bytes.
+/// the 32 KiB before `start`. `out` needs `bound(end - start)` bytes, and `end` must fit 32 bits.
 pub fn Encoder.compress(mut e: Encoder, data: [u8], start: u64, end: u64, last: bool, mut out: [u8]) -> u64 {
     let window = data[0..end]
     let b = bgzip.bits.Writer.new()
@@ -180,19 +183,15 @@ pub fn Encoder.compress(mut e: Encoder, data: [u8], start: u64, end: u64, last: 
     } else if e.params.strategy is .Stored {
         write_stored(window, start, end, last, mut b, mut out)
     } else {
-        // Keep stored positions inside 32 bits.
-        if e.bias.to_u64() + end + WINDOW >= 0xffff_0000 {
-            std.slice.fill(mut e.hash3, 0)
-            std.slice.fill(mut e.hash4, 0)
-            e.bias = WINDOW.to_u32() + 1
-        }
+        // Forget the last job's positions. The links need no clearing: only live heads reach them.
+        let heads: u64 = if e.params.strategy is .Fast { 0 } else { HASH4 }
+        std.slice.fill(mut e.table.slice_mut(heads, e.table.len()), 0)
         match e.params.strategy {
             .Fast => compress_fast(mut e, window, start, last, mut b, mut out)
             .Greedy => compress_greedy(mut e, window, start, last, mut b, mut out)
             .Lazy => compress_lazy(mut e, window, start, last, false, mut b, mut out)
             _ => compress_lazy(mut e, window, start, last, true, mut b, mut out)
         }
-        e.bias += (end + WINDOW + 1).to_u32()
     }
     if last {
         if b.count > 0 { b.count = 8 }

@@ -1,7 +1,29 @@
 namespace bgzip
 
 pub fn main() needs { std.sys.Host } fails { std.sys.IoError, bgzip.gzip.Error, bgzip.inflate.Error } {
-    let input = std.sys.Fs.read(std.os.args()[0])?
+    let args = std.os.args()
+    let input = std.sys.Fs.read(args[0])?
+    if args.len() > 1 {
+        let level = std.num.parse_u64(args[1]) ?? 6
+        let t0 = std.perf.now_ns()
+        let e = bgzip.deflate.Encoder.new(level)
+        let out = std.Vec.zeroed_u8(18 + bgzip.deflate.bound(input.len()))
+        let job: u64 = 1 << 20
+        let pos: u64 = 10
+        let at: u64 = 0
+        while at < input.len() {
+            let end = std.num.min(at + job, input.len())
+            pos += e.compress(input, at, end, end == input.len(), mut out[pos..out.len()])
+            at = end
+        }
+        let t1 = std.perf.now_ns()
+        out[0] = 0x1f; out[1] = 0x8b; out[2] = 8; out[9] = 3
+        std.bytes.store_u32_le(mut out.items, pos, std.hash.crc32(input))
+        std.bytes.store_u32_le(mut out.items, pos + 4, input.len().to_u32())
+        std.sys.Stdio.eprintln("L$level ${pos + 8} ${input.len() * 1000 / (t1 - t0)} MB/s")
+        if args.len() > 2 { std.sys.Stdio.write_out(out[0..pos + 8])? }
+        return
+    }
     let .Some(h) = bgzip.gzip.parse_header(input)? else { return }
     let d = bgzip.inflate.Decoder.new()
     let out = std.Vec.zeroed_u8(32768 + 524288)
