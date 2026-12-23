@@ -178,6 +178,11 @@ as_others() {
     ok "the patch is small" '[ $(wc -c < p.zst) -lt 1000000 ]'
     ok "we read its patch" 'zstd -qc --patch-from=../mixed longer | zstd_d --patch-from=../mixed | cmp -s - longer'
 
+    # Options that came after the version of zstd we follow.
+    ok "takes --max" 'zstd_c --max longer | zstd -dqc | cmp -s - longer'
+    ok "takes --jobsize" 'zstd_c --jobsize=2M longer | zstd -dqc | cmp -s - longer && ! zstd_c --jobsize=2X longer >/dev/null 2>&1'
+    ok "takes sizes in G" 'zstd_c longer | zstd_d --memory=1GiB | cmp -s - longer && zstd_c longer | zstd_d -M2G | cmp -s - longer'
+
     # A change to the input leaves the output well after it as it was.
     { head -c 1000000 longer; echo inserted; tail -c +1000001 longer; } > changed
     for name in gzip zstd; do

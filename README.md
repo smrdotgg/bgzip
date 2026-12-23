@@ -47,7 +47,8 @@ curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | BG
 They take effect where `~/.local/bin` comes before `/usr/bin` in your `PATH`. To go back, delete the links.
 
 [`tests/dropin.py`](tests/dropin.py) runs over a thousand commands with the real program and with this
-one, and compares everything they print and every file they leave. It follows gzip 1.12 and zstd 1.5.5.
+one, and compares everything they print and every file they leave. It follows gzip 1.12 and zstd 1.5.5, the ones in
+Ubuntu 24.04. Of what newer zstds added, it takes `--max`, `--jobsize` and sizes in G.
 
 What's different:
 

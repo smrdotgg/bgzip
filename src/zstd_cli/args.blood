@@ -111,6 +111,14 @@ pub fn Args.read(mut a: Args, words: Vec<Vec<u8>>) fails { Usage } {
                 "version" => { a.mode = .Version; return }
                 "help" => { a.mode = .Help; return }
                 "ultra" => { ultra = true }
+                // From zstd after 1.5.5. A window that zstd reads without being told to is enough here.
+                "max" => {
+                    if value is .Some(_) { fail Usage {} }
+                    ultra = true
+                    level = .Some(TOP_ULTRA)
+                    a.long = true
+                    a.window_log = 27
+                }
                 "fast" => {
                     let used: u64 = 0
                     let n = if value is .Some(v) { number(v, mut used)? } else { 1 }
@@ -159,7 +167,7 @@ priv fn takes_value(name: str) -> bool {
     false
 }
 
-/// The number at `word[at..]`, with K or M after it perhaps. Moves `at` past it.
+/// The number at `word[at..]`, with K, M or G after it perhaps. Moves `at` past it. 1.5.5 has no G yet.
 priv fn number(word: [u8], mut at: u64) -> u64 fails { Usage } {
     let n: u64 = 0
     while at < word.len() && word[at] >= '0' && word[at] <= '9' {
@@ -167,8 +175,8 @@ priv fn number(word: [u8], mut at: u64) -> u64 fails { Usage } {
         at += 1
         if n > U32_MAX { fail Usage { message: TOO_LARGE } }
     }
-    if at < word.len() && (word[at] == 'K' || word[at] == 'M') {
-        n <<= if word[at] == 'K' { 10 } else { 20 }
+    if at < word.len() && (word[at] == 'K' || word[at] == 'M' || word[at] == 'G') {
+        n <<= if word[at] == 'K' { 10 } else if word[at] == 'M' { 20 } else { 30 }
         at += 1
         if at < word.len() && word[at] == 'i' { at += 1 }
         if at < word.len() && word[at] == 'B' { at += 1 }
@@ -258,7 +266,7 @@ priv fn Args.long(mut a: Args, name: str, value: Option<Vec<u8>>) fails { Usage 
     let none: u64 = 0
     if !takes_value(name) && value is .Some(_) {
         match name {
-            "long" | "format" | "auto-threads" | "zstd" | "adapt" | "priority" => {}
+            "long" | "format" | "auto-threads" | "zstd" | "adapt" | "priority" | "jobsize" => {}
             "train-cover" | "train-fastcover" | "train-legacy" => {}
             _ => { fail Usage {} }
         }
@@ -321,6 +329,7 @@ priv fn Args.long(mut a: Args, name: str, value: Option<Vec<u8>>) fails { Usage 
         }
         "no-dictID" => { a.dictionary_id = false }
         "zstd" => { a.tune(given)? }
+        "jobsize" => { let _ = size_of(given)? }
         "adapt" => { if value is .Some(v) { adapt(v)? } }
         "patch-from" => { a.dictionary = .Some(given.clone()); a.patch = true }
         "trace" => { fail Usage { message: "zstd: --trace isn't supported by bgzip " } }
@@ -395,7 +404,7 @@ More options:
       --[no-]pass-through copy data in other formats as it is
 
 Compression:
-      --ultra             allow levels up to 22
+      --ultra             allow levels up to 22; --max is the highest level, with --long
       --fast[=N]          faster than level 1, the more so the larger N
       --long[=N]          also find long matches up to 2^N bytes back (default 27, at most 28)
       --patch-from=FILE   only store what's different from FILE; uncompressing needs it as well
@@ -416,7 +425,8 @@ Timing:
   -i N                    for at least N seconds each (default 3)
 
 Accepted without effect: --adapt, --[no-]asyncio, --auto-threads, --priority, --zstd, -B,
---[no-]row-match-finder, --[no-]compress-literals, --size-hint, --target-compressed-block-size.
+--jobsize, --[no-]row-match-finder, --[no-]compress-literals, --size-hint,
+--target-compressed-block-size.
 Not supported: --train, --format=xz, lzma or lz4.
 "
 }

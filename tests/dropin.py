@@ -7,6 +7,9 @@ Each case is a shell command. It runs twice, in twin folders: once with the syst
 with links to BGZIP in front of them on the PATH. The exit status, both output streams and the files
 left behind (name, kind, mode, time, content) must be the same. Compressed files may differ in their
 bytes, so those are compared by what the real tools make of them.
+
+The tools to follow are gzip 1.12 and zstd 1.5.5. Others have other messages, so with those some cases
+differ. To use the ones in /usr/bin: PATH=/usr/bin:$PATH tests/dropin.py
 """
 import concurrent.futures
 import hashlib
@@ -152,6 +155,9 @@ def main():
         subprocess.run(["bash", "-ec", SETUP], cwd=template, check=True, env=dict(os.environ, LC_ALL="C"))
         for name in NAMES:
             os.symlink(binary, f"{links}/{name}")
+        for name in ("gzip", "zstd"):
+            told = subprocess.run([name, "--version"], capture_output=True, text=True).stdout
+            print(f"against {shutil.which(name)}: {told.splitlines()[0]}")
         cases = [(c, ()) if isinstance(c, str) else (c[0], c[1:]) for c in CASES]
         cases = [c for c in cases if re.search(pattern, c[0])]
 
