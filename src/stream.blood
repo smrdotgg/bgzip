@@ -21,6 +21,10 @@ pub enum Fault {
     Gzip { error: bgzip.gzip.Error }
     Inflate { error: bgzip.inflate.Error }
     Zstd { error: bgzip.zstd.Error }
+    /// A damaged `.Z` file.
+    Lzw
+    /// A zip archive that starts with something other than a plain or deflated file.
+    Zip
 }
 
 /// Buffered bytes from a descriptor. `buf[at..len]` is unread.

@@ -71,7 +71,7 @@ def main():
     save("old", text)
     save("old.Z", lzw(text))
     save("bits12.Z", lzw(text, 12))
-    save("bits9.Z", lzw(text[:50000], 9))
+    save("bits10.Z", lzw(text[:50000], 10))
     save("plain.Z", lzw(text, 14, blocks=False))
     save("resets.Z", lzw(text, 13, reset_at=20000))
     save("runs.Z", lzw(b"a" * 100000 + text[:100] + b"b" * 5000))

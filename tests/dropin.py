@@ -141,6 +141,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dropin-") as top:
         template, links = f"{top}/template", f"{top}/bin"
         os.mkdir(template); os.mkdir(links)
+        os.mkdir(f"{template}/old")
+        subprocess.run([sys.executable, f"{sys.path[0]}/old_formats.py", f"{template}/old"], check=True)
         subprocess.run(["bash", "-ec", SETUP], cwd=template, check=True, env=dict(os.environ, LC_ALL="C"))
         for name in NAMES:
             os.symlink(binary, f"{links}/{name}")

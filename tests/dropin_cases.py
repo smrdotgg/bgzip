@@ -46,6 +46,14 @@ GZIP = [
 
 ZSTD = []
 
+# Older formats. The archives' sizes on disk and gzip's idea of their checksums don't matter.
+OLD = ["old.Z", "bits12.Z", "bits10.Z", "plain.Z", "resets.Z", "runs.Z", "nothing.Z", "short.Z", "wrong.Z"]
+ZIP = ["deflated.zip", "stored.zip", "piped.zip", "two.zip", "bzip2.zip", "badcrc.zip", "cut.zip"]
+for name in OLD + ZIP:
+    GZIP += [f"zcat old/{name} | cksum", f"zcat < old/{name} | cksum", f"gzip -tv old/{name}", f"gunzip -S .zip -f old/{name}",
+             f"gunzip -S .zip -fk old/{name}", (f"gzip -lv old/{name}", SIZES), (f"gunzip -S .zip -fv old/{name}", SIZES)]
+GZIP += ["cat old/old.Z a.gz | zcat | cksum", "cat a.gz old/old.Z | zcat | cksum", "cat old/deflated.zip a.gz | zcat | cksum"]
+
 # With and without an output file in the way.
 GZIP += [(f"rm *.gz; {c}" if isinstance(c, str) else (f"rm *.gz; {c[0]}", *c[1:]))
          for c in GZIP[:GZIP.index("touch new.gz; mv a new; gzip -v new")] if (c if isinstance(c, str) else c[0]).startswith("gzip ")]

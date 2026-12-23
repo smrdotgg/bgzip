@@ -141,7 +141,15 @@ priv fn ends_with(path: [u8], suffix: [u8]) -> bool {
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 /// What's known about the input.
-priv struct Origin { name: Vec<u8>, size: Option<u64>, stored_name: Option<Vec<u8>>, mtime: u32 }
+priv struct Origin {
+    name: Vec<u8>
+    size: Option<u64>
+    /// What a gzip header is to say.
+    stored_name: Option<Vec<u8>>
+    mtime: u32
+    /// Whether the output takes the input's place.
+    replaced: bool
+}
 
 priv fn seconds(st: std.sys.CStat) -> u32 {
     let t = std.sys.stat_mtime(st).sec
@@ -155,7 +163,7 @@ priv fn Run.standard_input(mut r: Run) needs { System } fails { Problem } {
     let got = try { std.os.Libc.fstat(0, mut st)? } catch { _ => -1 }
     let dated = got == 0 && bgzip.disk.kind(st) == bgzip.disk.FILE
     let from = Origin {
-        name: std.bytes.of_str("stdin"), size: .None, stored_name: .None,
+        name: std.bytes.of_str("stdin"), size: .None, stored_name: .None, replaced: false,
         mtime: if dated && r.a.time != .Some(false) { seconds(st) } else { 0 },
     }
     let input = r.open_input(0, from)?
@@ -267,6 +275,7 @@ priv fn Run.origin(r: Run, s: Source) -> Origin {
         size: if bgzip.disk.kind(s.st) == bgzip.disk.FILE { .Some(std.sys.stat_size(s.st).to_u64()) } else { .None },
         stored_name: if r.a.name != .Some(false) { .Some(base_name(s.path)) } else { .None },
         mtime: if r.a.time != .Some(false) { seconds(s.st) } else { 0 },
+        replaced: in_place(r.a),
     }
 }
 
@@ -446,7 +455,8 @@ priv fn Run.open_input(mut r: Run, fd: i32, from: Origin) -> Opened needs { std.
 priv struct Sizes {
     packed: u64
     plain: u64
-    crc: Option<u32> = .None
+    kind: bgzip.stream.Kind = .Gzip
+    crc: u32 = 0
     /// Bytes of gzip's headers and trailers, which it leaves out of the ratio.
     overhead: u64 = 0
 }
@@ -488,9 +498,14 @@ priv fn Run.transfer(
     } else if end.garbage {
         r.report(Problem { text: about(from.name, ": decompression OK, trailing garbage ignored"), weight: .Warning, begun: true })
     }
+    if end.more {
+        // Replacing the archive would lose the other files.
+        if from.replaced { fail Problem { text: about(from.name, " has more than one entry -- unchanged"), weight: .Error } }
+        r.report(Problem { text: about(from.name, " has more than one entry--rest ignored"), weight: .Warning })
+    }
     if end.garbage && r.a.mode is .List { fail Problem { text: std.bytes.Bytes.new(), weight: .Warning } }
     Sizes {
-        packed: opened.input.total, plain: output.total, crc: if end.format is .Gzip { .Some(end.crc) } else { .None },
+        packed: opened.input.total, plain: output.total, kind: end.kind, crc: end.crc,
         overhead: end.overhead,
     }
 }
@@ -513,6 +528,8 @@ priv fn Run.fault(mut r: Run, f: bgzip.stream.Fault, from: [u8], to: [u8]) -> Pr
         .Gzip { error } => { return Problem { text: about(from, gzip_text(error)), weight: .Error } }
         .Inflate { error } => if error is .Truncated { "unexpected end of file" } else { "invalid compressed data--format violated" },
         .Zstd { error } => zstd_text(error),
+        .Lzw => if in_place(r.a) { "corrupt input. Use zcat to recover some data." } else { "corrupt input." },
+        .Zip => "first entry not deflated or stored -- use unzip",
     }
     Problem { text: about(from, ": $what"), weight: .Error, begun: true }
 }
@@ -562,8 +579,8 @@ priv fn List.add(mut l: List, a: bgzip.cli.Args, s: Sizes, mtime: u32, name: [u8
         line.push_str("${if a.verbose { "method  crc     date  time  " } else { "" }}         compressed        uncompressed  ratio uncompressed_name\n")
     }
     if a.verbose {
-        line.push_str(if s.crc is .Some(_) { "defla " } else { "zstd  " })
-        if s.crc is .Some(c) { line.push_hex(c.to_u64(), 8, .Lower) } else { line.push_str("--------") }
+        line.push_str(match s.kind { .Gzip | .Zip => "defla ", .Stored => "store ", .Lzw => "compr ", .Zstd => "zstd  " })
+        if s.kind is .Gzip { line.push_hex(s.crc.to_u64(), 8, .Lower) } else { line.push_str("ffffffffffffffff") }
         let at = std.time.Timestamp { ns: mtime.to_i64() * 1_000_000_000 }
         line.push_str(try { " ${std.time.format_civil(std.time.local(at)?, "%b %e %H:%M")} " } catch { _ => "              " })
     }
