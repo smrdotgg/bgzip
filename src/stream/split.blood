@@ -90,17 +90,21 @@ priv fn join(
             pos = try { joiner.finish(ready, mut out, pos, wrapped)? } catch { e => fail .Zstd { error: e } }
             if h.checksum && check { hash.update(out.view_of()[from..pos]) }
             made += pos - from
+            // As in `Decoder.run`, the last block only counts if the checksum after it is right.
+            if scout.ended && flying == 1 {
+                if h.content_size is .Some(n) && n != made { fail .Zstd { error: .Corrupt } }
+                if h.checksum {
+                    input.need(4)?
+                    if input.ready() < 4 { fail .Truncated }
+                    let sum = std.bytes.load_u32_le(input.buf, input.at).to_u64()
+                    input.at += 4
+                    if check && (hash.finish() & 0xffff_ffff) != sum { fail .Zstd { error: .BadChecksum } }
+                }
+            }
             output.write(out.view_of()[from..pos])?
             spare.push(move ready)
             next += 1
             flying -= 1
         }
     }
-    if h.content_size is .Some(n) && n != made { fail .Zstd { error: .Corrupt } }
-    if !h.checksum { return }
-    input.need(4)?
-    if input.ready() < 4 { fail .Truncated }
-    let sum = std.bytes.load_u32_le(input.buf, input.at).to_u64()
-    input.at += 4
-    if check && (hash.finish() & 0xffff_ffff) != sum { fail .Zstd { error: .BadChecksum } }
 }
