@@ -6,7 +6,7 @@ probe() { name=$1; shift; echo "=== $name"
   for i in 1 2 3 4 5; do /usr/bin/time -f "%e s wall %U user %S sys" "$@" > $M/out; done
   $P record -q -F 4999 -e cpu-clock -o $M/p "$@" > $M/out 2>$M/err || head -3 $M/err
   ls -l $M/p; cat $M/err | head -5
-  $P script -i $M/p -F tid,ip,sym 2>$M/err | python3 count.py; head -5 $M/err; }
+  $P script -i $M/p -F tid,ip,sym --show-mmap-events 2>$M/err | python3 count.py $B; head -5 $M/err; }
 probe "gzip -d" $B -dc $M/s.gz
 probe "zstd -d" $B -dc $M/s.zst
 probe "gzip -1" $B -c -1 $F
