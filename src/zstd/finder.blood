@@ -7,6 +7,11 @@ priv const LANE: u64 = 16
 /// The furthest back a sequence can say. See `pack_seq`.
 priv const MAX_DISTANCE: u64 = (1 << 28) - 8
 
+/// A group of positions, all in one line of the caches.
+@align(64)
+@derive(Copy)
+priv struct Row { at: [u32; 16] }
+
 pub struct Finder {
     priv params: Params
     priv window: u64
@@ -14,16 +19,12 @@ pub struct Finder {
     /// no special care, because every candidate's bytes are compared anyway.
     priv heads: Vec<u32>
     /// `Row`: groups of positions, with one byte of hash each to compare all at once.
-    priv rows: Vec<[u32; 16]>
+    priv rows: Vec<Row>
     priv tags: Vec<[u8; 16]>
     /// The newest entry of each row. Older ones follow it, wrapping around.
     priv newest: Vec<u8>
     /// The first position `Row` hasn't entered yet.
     priv next: u64
-    /// Candidates of the search under way. Kept here so that it needn't be cleared each time.
-    priv close: [u32; 64]
-    /// Means nothing: a place to put what `Finder.touch` loads.
-    priv touched: u32
     /// The two offsets used last.
     priv rep0: u64
     priv rep1: u64
@@ -40,8 +41,8 @@ pub fn Finder.new(params: Params) -> Finder {
     let rows = if lanes == 0 { 0 } else { lanes / row_lanes(params) }
     Finder {
         params, window: std.num.min<u64>(1u64 << params.window_log, MAX_DISTANCE), heads: std.Vec.filled<u32>(heads, 0),
-        rows: std.Vec.filled<[u32; 16]>(lanes, [0; 16]), tags: std.Vec.filled<[u8; 16]>(lanes, [0; 16]),
-        newest: std.Vec.zeroed_u8(rows), next: 0, close: [0; 64], touched: 0, rep0: 1, rep1: 4,
+        rows: std.Vec.filled<Row>(lanes, Row { at: [0; 16] }), tags: std.Vec.filled<[u8; 16]>(lanes, [0; 16]),
+        newest: std.Vec.zeroed_u8(rows), next: 0, rep0: 1, rep1: 4,
     }
 }
 
@@ -52,7 +53,7 @@ priv fn row_lanes(p: Params) -> u64 { if p.search_log <= 4 { 1 } else if p.searc
 @overflow(wrap)
 pub fn Finder.begin(mut f: Finder, data: [u8], start: u64, end: u64) {
     std.slice.fill(mut f.heads.view_of_mut(), 0)
-    std.slice.fill(mut f.rows.view_of_mut(), [0; 16])
+    std.slice.fill(mut f.rows.view_of_mut(), Row { at: [0; 16] })
     std.slice.fill(mut f.tags.view_of_mut(), [0; 16])
     std.slice.fill(mut f.newest.view_of_mut(), 0)
     f.rep0 = 1
@@ -365,21 +366,7 @@ priv fn Finder.put_row(mut f: Finder, row: u64, tag: u8, lanes: u64, at: u64) {
     f.newest[row] = slot.to_u8()
     let lane = row * lanes + slot / LANE
     f.tags[lane][slot % LANE] = tag
-    f.rows[lane][slot % LANE] = at.to_u32()
-}
-
-/// How many positions ahead `Finder.touch` works.
-priv const AHEAD: u64 = 8
-
-/// Load from the row that `at` belongs to. Rows are seldom in the fastest caches, so asking for
-/// one a few positions early lets the processor fetch it while it does other work.
-@inline(always)
-@overflow(wrap)
-priv fn Finder.touch(mut f: Finder, data: [u8], at: u64, lanes: u64, bits: u64, shift: u64) {
-    if data.len() < 8 || at > data.len() - 8 { return }
-    let row = hash_at(data, at, shift, bits) >> 8
-    let lane = row * lanes + f.newest[row].to_u64() / LANE
-    f.touched ^= f.rows[lane][0] ^ f.tags[lane][0].to_u32()
+    f.rows[lane].at[slot % LANE] = at.to_u32()
 }
 
 /// Enter every position before `to` that isn't in a row yet. Only the ends of a long stretch
@@ -464,7 +451,7 @@ priv fn row_search(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, lane
         let slot = (newest + mask.trailing_zeros()) & (entries - 1)
         mask &= mask - 1
         tries -= 1
-        let old = f.rows[row * lanes + slot / LANE][slot % LANE].to_u64()
+        let old = f.rows[row * lanes + slot / LANE].at[slot % LANE].to_u64()
         let distance = at - old
         if distance > f.window || old >= at { break }
         let tail = at + found.length - 3
