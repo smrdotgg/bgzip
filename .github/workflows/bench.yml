@@ -16,7 +16,21 @@ on:
 permissions:
   contents: read
 jobs:
+  corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: bench/corpus
+          key: silesia-1
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: bench/fetch.sh corpus
   bench:
+    needs: corpus
     strategy:
       fail-fast: false
       matrix:
@@ -35,13 +49,16 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-blood
+      - uses: actions/cache/restore@v4
+        with:
+          path: bench/corpus
+          key: silesia-1
+          fail-on-cache-miss: true
       - uses: actions/cache@v4
         with:
-          path: |
-            bench/corpus
-            bench/rivals
-          key: bench-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
-      - run: bench/fetch.sh
+          path: bench/rivals
+          key: rivals-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
+      - run: bench/fetch.sh rivals
       - name: Build
         run: |
           blood build $FLAGS -o build/bgzip
