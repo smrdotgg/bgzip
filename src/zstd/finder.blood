@@ -136,14 +136,7 @@ priv fn same4(data: [u8], a: u64, b: u64) -> bool { std.bytes.load_u32_le(data, 
 @inline(always)
 @overflow(wrap)
 priv fn match_length(data: [u8], at: u64, distance: u64, known: u64, end: u64) -> u64 {
-    let i = at + known
-    while i + 8 <= end {
-        let diff = std.bytes.load_u64_le(data, i) ^ std.bytes.load_u64_le(data, i - distance)
-        if diff != 0 { return i - at + (diff.trailing_zeros() >> 3) }
-        i += 8
-    }
-    while i < end && data[i] == data[i - distance] { i += 1 }
-    i - at
+    bgzip.copy.match_end(data, at + known, distance, end) - at
 }
 
 /// How far a match at `at` extends backwards, to `anchor` at most.
