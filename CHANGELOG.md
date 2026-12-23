@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+It can now stand in for GNU gzip and Meta's zstd.
+
+- Started as `gzip`, `gunzip` or `zcat`, it has gzip's options, output, messages and exit statuses.
+  Started as `zstd`, `unzstd`, `zstdcat` or `zstdmt`, it has zstd's. `BGZIP_LINKS=yes` makes the
+  installer add these names.
+- Zstandard dictionaries, trained or not, for both directions: `zstd -D`.
+- `zstd --long` finds long matches up to 256 MB back, and `zstd --patch-from` stores what's different
+  from another file.
+- `--rsyncable` for both formats: a change to the input only changes the output near it.
+- Reads `.Z` files and `.zip` archives with one file, as gzip does.
+- Files keep their owner and group where that's allowed. An interrupted run removes its unfinished file.
+- gzip files uncompress about 15% faster on x86-64, and 2 to 4% on ARM64.
+
 ## 0.2.0
 
 Faster, with the same formats and options.

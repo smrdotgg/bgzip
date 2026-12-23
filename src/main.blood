@@ -48,7 +48,7 @@ priv fn as_gzip(program: str, first: str, words: Vec<Vec<u8>>) -> u8 needs { bgz
     }
     match args.mode {
         .Help => print(bgzip.cli.help(args)),
-        .Version => print("$program ${if program == "gzip" { "1.12-compatible (bgzip ${bgzip.cli.VERSION})" } else { bgzip.cli.VERSION }}\n$LICENSE"),
+        .Version => print(if program == "gzip" { "gzip 1.12-compatible (bgzip ${bgzip.cli.VERSION})\n$LICENSE" } else { "bgzip ${bgzip.cli.VERSION}\n" }),
         .License => print(LICENSE),
         .Bench => bgzip.bench.run(args),
         _ => bgzip.files.run(args),

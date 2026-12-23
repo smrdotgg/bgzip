@@ -1,7 +1,7 @@
 /// The command line of gzip, and of bgzip under its own name: gzip's options and a few more.
 namespace bgzip.cli
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 @derive(Copy, Eq)
 pub enum Mode { Compress, Decompress, Test, List, Bench, Help, Version, License }

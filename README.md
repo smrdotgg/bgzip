@@ -4,10 +4,10 @@ gzip and Zstandard, both compression and decompression, written from scratch in
 [Blood](https://blood-lang.org). It has no C code and no unsafe blocks: every array access is
 bounds-checked, unless the compiler proves that it can't fail.
 
-[Install](#install) · [Use](#use) · [Benchmarks](#benchmarks) · [How it works](#how-it-works)
+[Install](#install) · [In place of gzip and zstd](#in-place-of-gzip-and-zstd) · [Use](#use) · [Benchmarks](#benchmarks) · [How it works](#how-it-works)
 
 It reads and writes the standard formats, so `gzip`, `pigz`, `zstd` and `bgzip` can open each
-other's files.
+other's files. Started as `gzip` or `zstd`, it behaves like that program.
 
 ## Install
 
@@ -25,7 +25,7 @@ The script checks the download against its SHA-256 sum and puts one file in `~/.
 choose another place or version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | BGZIP_DIR=/usr/local/bin BGZIP_VERSION=v0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | BGZIP_DIR=/usr/local/bin BGZIP_VERSION=v0.3.0 sh
 ```
 
 You can also take an archive from the [releases page](https://github.com/smrdotgg/bgzip/releases).
@@ -33,9 +33,34 @@ You can also take an archive from the [releases page](https://github.com/smrdotg
 htslib, a genomics library, has a different program that is also called `bgzip`. If you use it,
 install this one into a directory of its own.
 
+## In place of gzip and zstd
+
+The program goes by the name it's started with. As `gzip`, `gunzip` or `zcat` it takes GNU gzip's
+options, and as `zstd`, `unzstd`, `zstdcat` or `zstdmt` those of Meta's zstd. Output, messages, prompts
+and exit statuses are the same too, so scripts, `tar` and other programs needn't know. To install it
+with links for all of these names:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | BGZIP_LINKS=yes sh
+```
+
+They take effect where `~/.local/bin` comes before `/usr/bin` in your `PATH`. To go back, delete the links.
+
+[`tests/dropin.py`](tests/dropin.py) runs over a thousand commands with the real program and with this
+one, and compares everything they print and every file they leave. It follows gzip 1.12 and zstd 1.5.5.
+
+What's different:
+
+- Compressed files have other bytes and slightly other sizes.
+- It uses every CPU by default. `zstd -T1` and `bgzip -p 1` don't.
+- zstd's levels from 13 up give what level 12 does, for now, and `--fast` what level 1 does.
+- `zstd --train` isn't there yet, nor are `--format=xz`, `lzma` and `lz4`. Dictionaries themselves work.
+- Of the old formats gzip reads, `.Z` and `.zip` work but `pack` and `lzh` don't.
+- `gzip -l` shows the right size and ratio for files of several members.
+
 ## Use
 
-The options are those of `gzip` and `pigz`, plus `-z` for Zstandard.
+Under its own name the program has gzip's options, some of pigz's, and `-z` for Zstandard.
 
 ```sh
 bgzip notes.txt             # notes.txt.gz replaces notes.txt
@@ -103,11 +128,12 @@ run the [Bench workflow](.github/workflows/bench.yml) in a fork, or time a file 
 - **Deflate** cuts the input into 1 MiB jobs like pigz. Each job sees the 32 KiB before it and
   ends on a byte boundary, so the jobs' outputs can be joined. The hash chains, lazy matching and
   block splitting follow libdeflate's design.
-- **Zstandard decompression** handles everything in the format except dictionaries. Large windows
-  go through a ring buffer.
+- **Zstandard decompression** handles everything in the format. Large windows go through a ring
+  buffer.
 - **Zstandard compression** has three match finders: one hash table for levels 1 and 2, two for 3
   and 4, and a SIMD search of hash rows with lazy matching from 5 up. The parameters follow
-  the reference encoder's levels.
+  the reference encoder's levels. `--long` and `--patch-from` add a finder that samples the data by
+  a rolling hash and so can look back much further.
 - **CRC-32 and xxHash64** come from Blood's standard library. Everything read is checked.
 
 `src/stream/` runs these on files and pipes with a fixed amount of memory.
@@ -116,8 +142,9 @@ run the [Bench workflow](.github/workflows/bench.yml) in a fork, or time a file 
 
 `blood test --release` runs the unit tests. `tests/interop.sh` then exchanges files with the
 system's `gzip`, `pigz` and `zstd` in both directions and compares SHA-256 sums. It also tries
-damaged and cut-off files. [CI](https://github.com/smrdotgg/bgzip/actions/workflows/ci.yml) runs both on Linux
-x86-64, Linux ARM64 and macOS.
+damaged and cut-off files. `tests/dropin.py` compares the command with the ones it stands in for.
+[CI](https://github.com/smrdotgg/bgzip/actions/workflows/ci.yml) runs the first two on Linux x86-64, Linux
+ARM64 and macOS, and the last on Linux.
 
 ## Build it yourself
 
