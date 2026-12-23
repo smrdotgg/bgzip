@@ -112,7 +112,8 @@ in_place() {
     mkdir -p tree/sub && cp a tree/x && cp a tree/sub/y
     ok "recursive" '"$bin" -r tree && [ -e tree/x.gz ] && [ -e tree/sub/y.gz ] && "$bin" -dr tree && [ "$(sum < tree/sub/y)" = "$want" ]'
     ok "list" 'gzip -kf a; "$bin" -l a.gz | tail -1 | grep -qE "^ +$(stat -c %s a.gz) +$(stat -c %s a) +[0-9.]+% a$"'
-    ok "odd names" 'cp a -- "-w $(printf "\xff")" && "$bin" -- "-w $(printf "\xff")" && [ -e "-w $(printf "\xff").gz" ]'
+    # macOS file systems only take UTF-8 names.
+    [ "$(uname)" = Darwin ] || ok "odd names" 'cp a -- "-w $(printf "\xff")" && "$bin" -- "-w $(printf "\xff")" && [ -e "-w $(printf "\xff").gz" ]'
     cd ..
     echo "$checks $fails" > "$dir/.count.$1"
 }
