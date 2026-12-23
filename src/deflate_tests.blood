@@ -1,14 +1,17 @@
 namespace bgzip.deflate
 
 priv fn inflate_all(input: [u8], size: u64) -> Vec<u8> fails { bgzip.inflate.Error } {
-    let out = std.Vec.zeroed_u8(size + 1_024)
+    let out: Vec<u8> = []
     let d = bgzip.inflate.Decoder.new()
     let at: u64 = 0
-    let pos: u64 = 0
-    let status = d.run(input, mut at, true, mut out, mut pos, 0)?
-    assert status is .Done
+    loop {
+        let status = d.run(input, mut at, true)?
+        out.append_copy(d.fresh().to_vec())
+        if status is .Done { break }
+        assert status is .NeedOutput
+    }
     assert at == input.len()
-    out.truncate(pos)
+    assert out.len() == size
     out
 }
 
@@ -56,16 +59,13 @@ test "matches after long strides" {
 priv fn inflate_in_pieces(input: [u8], seed: u64) -> Vec<u8> fails { bgzip.inflate.Error } {
     let rng = std.rand.seeded(seed)
     let d = bgzip.inflate.Decoder.new()
-    let window = std.Vec.zeroed_u8(bgzip.inflate.WINDOW + 5_000 + rng.below(40_000))
     let out: Vec<u8> = []
     let held: Vec<u8> = []
     let taken: u64 = 0
-    let pos: u64 = 0
     loop {
-        let from = pos
         let at: u64 = 0
-        let status = d.run(held, mut at, taken == input.len(), mut window, mut pos, 0)?
-        out.append_copy(window.view_of()[from..pos].to_vec())
+        let status = d.run(held, mut at, taken == input.len())?
+        out.append_copy(d.fresh().to_vec())
         held = held.view_of()[at..held.len()].to_vec()
         match status {
             .Done => { assert held.len() == 0 && taken == input.len(); return out }
@@ -75,11 +75,7 @@ priv fn inflate_in_pieces(input: [u8], seed: u64) -> Vec<u8> fails { bgzip.infla
                 held.append_copy(input[taken..end].to_vec())
                 taken = end
             }
-            .NeedOutput => {
-                let keep = std.num.min<u64>(pos, bgzip.inflate.WINDOW)
-                window.copy_within(0, pos - keep, keep)
-                pos = keep
-            }
+            .NeedOutput => {}
         }
     }
 }

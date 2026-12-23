@@ -1,17 +1,19 @@
-/// A resumable DEFLATE (RFC 1951) decoder over caller-owned slices.
+/// A resumable DEFLATE (RFC 1951) decoder.
 ///
-/// The caller owns both buffers. `Decoder.run` consumes `input[at..]`, writes `out[pos..]` and
-/// stops when it needs more of either, so files of any size decode in constant memory. `out[..pos]`
-/// is the LZ77 history: the caller keeps the last 32 KiB there when it moves the buffer along.
+/// `Decoder.run` consumes `input[at..]` and stops when it needs more, or when its own output buffer
+/// is full, so files of any size decode in constant memory. `Decoder.fresh` is what the last run
+/// made. The buffer keeps the 32 KiB before that as history.
 ///
-/// Decoding is table driven. One 32-bit entry holds everything a symbol needs:
+/// Decoding is table driven. One 32-bit entry holds everything one or two symbols need. The low six
+/// bits are always the number of bits to consume.
 ///
-///     literal   bit 31 set, bits 16-23 the byte, bits 0-7 the bits to consume
-///     length    bits 16-30 the base, bits 8-11 the code's bits, bits 0-7 code plus extra bits
-///     distance  the same as a length
-///     subtable  EXCEPTIONAL|SUBTABLE, bits 16-30 the start, bits 8-11 its index bits, bits 0-7 the root bits
-///     end       EXCEPTIONAL|END, bits 0-7 the bits to consume
+///     literals  LITERAL, bits 8-15 a byte, bits 16-23 the next one if PAIR is set
+///     length    bits 13-21 the base, bits 6-9 how many bits come before the extra bits,
+///               bits 22-29 the literal before the length if AFTER_LITERAL is set
+///     subtable  EXCEPTIONAL|SUBTABLE, bits 16-28 its start, bits 6-9 its index bits
+///     end       EXCEPTIONAL|END
 ///     invalid   EXCEPTIONAL
+///     distance  bits 16-30 the base, bits 6-9 as for a length; or bit 31 and as above
 namespace bgzip.inflate
 
 @derive(Copy, Eq, Show)
@@ -25,24 +27,29 @@ priv enum Stage { Header, Stored, Codes, Done }
 
 pub const WINDOW: u64 = 32_768
 
-/// Free output `Decoder.run` wants before it enters the fast loop: two literals, then a wide
-/// copy. A call with less room than this still makes progress, one careful symbol at a time.
-pub const OUT_SLACK: u64 = 2 + 511 + bgzip.copy.SLACK
+/// The output buffer: the history, and as much new data as fits a core's own cache.
+priv const OUT_SIZE: u64 = WINDOW + 262_144
+
+/// Free output one turn of the fast loop may need: literals, the longest match and a wide copy.
+priv const OUT_SLACK: u64 = 6 + 511 + bgzip.copy.SLACK
 
 /// Unread input a caller should supply unless the input has ended. It covers the largest dynamic
 /// block header (under 570 bytes).
 pub const IN_SLACK: u64 = 1_024
 
 priv const LITERAL: u32 = 0x8000_0000
-priv const EXCEPTIONAL: u32 = 0x8000
-priv const SUBTABLE: u32 = 0x4000
+priv const PAIR: u32 = 0x0100_0000
+priv const AFTER_LITERAL: u32 = 0x1000
+priv const EXCEPTIONAL: u32 = 0x4000_0000
+priv const SUBTABLE: u32 = 0x1000
 priv const END: u32 = 0x2000
+priv const DIST_EXCEPTIONAL: u32 = 0x8000_0000
 
-priv const LIT_BITS: u64 = 11
-priv const LIT_MASK: u64 = 2_047
+priv const LIT_BITS: u64 = 12
+priv const LIT_MASK: u64 = 4_095
 /// Large enough for any code of 288 symbols up to 15 bits with an 11-bit root (at most 2342
 /// entries), rounded up to a power of two so one mask proves an index in bounds.
-priv const LIT_SIZE: u64 = 4_096
+priv const LIT_SIZE: u64 = 8_192
 priv const DIST_BITS: u64 = 8
 priv const DIST_MASK: u64 = 255
 /// At most 402 entries for 32 symbols up to 15 bits with an 8-bit root.
@@ -79,9 +86,13 @@ pub struct Decoder {
     priv stage: Stage
     priv last: bool
     priv stored_left: u64
-    priv lit: Vec<u32>
-    priv dist: Vec<u32>
+    priv lit: Vec<[u32; 8_192]>
+    priv dist: Vec<[u32; 512]>
     priv fixed_loaded: bool
+    priv out: Vec<[u8; 294_912]>
+    /// The end of the output so far, and where the last run began.
+    priv pos: u64
+    priv from: u64
 }
 
 pub fn Decoder.new() -> Decoder {
@@ -90,9 +101,12 @@ pub fn Decoder.new() -> Decoder {
         stage: .Header,
         last: false,
         stored_left: 0,
-        lit: std.Vec.filled<u32>(LIT_SIZE, EXCEPTIONAL),
-        dist: std.Vec.filled<u32>(DIST_SIZE, EXCEPTIONAL),
+        lit: std.Vec.filled<[u32; 8_192]>(1, [0; 8_192]),
+        dist: std.Vec.filled<[u32; 512]>(1, [0; 512]),
         fixed_loaded: false,
+        out: std.Vec.filled<[u8; 294_912]>(1, [0; 294_912]),
+        pos: 0,
+        from: 0,
     }
 }
 
@@ -102,35 +116,36 @@ pub fn Decoder.reset(mut d: Decoder) {
     d.stage = .Header
     d.last = false
     d.stored_left = 0
+    d.pos = 0
+    d.from = 0
 }
 
+/// What the last run decoded.
+pub fn Decoder.fresh(d: Decoder) -> [u8] { d.out[0][d.from..d.pos] }
+
+/// The entry for a symbol whose code has `bits` bits.
 @inline(always)
 @overflow(wrap)
-priv fn symbol_entry(alphabet: Alphabet, sym: u64) -> u32 {
+priv fn entry(alphabet: Alphabet, sym: u64, bits_in: u64) -> u32 {
+    let bits = bits_in.to_u32()
     if alphabet is .Litlen {
-        if sym < 256 { return LITERAL | (sym.to_u32() << 16) }
-        if sym == 256 { return EXCEPTIONAL | END }
+        if sym < 256 { return LITERAL | (sym.to_u32() << 8) | bits }
+        if sym == 256 { return EXCEPTIONAL | END | bits }
         let k = (sym - 257) & 31
         let base = LEN_BASE[k].to_u32()
         if base == 0 { return EXCEPTIONAL }
-        return (base << 16) | LEN_EXTRA[k].to_u32()
+        return (base << 13) | (bits << 6) | (bits + LEN_EXTRA[k].to_u32())
     }
     if alphabet is .Dist {
         let base = DIST_BASE[sym & 31].to_u32()
-        if base == 0 { return EXCEPTIONAL }
-        return (base << 16) | DIST_EXTRA[sym & 31].to_u32()
+        if base == 0 { return DIST_EXCEPTIONAL }
+        return (base << 16) | (bits << 6) | (bits + DIST_EXTRA[sym & 31].to_u32())
     }
-    sym.to_u32() << 16
+    (sym.to_u32() << 16) | bits
 }
 
-/// Add a code length to an entry: `bits` more to consume, and for a length or distance the same
-/// count as the shift that skips the code and leaves its extra bits.
-@inline(always)
-@overflow(wrap)
-priv fn with_bits(entry: u32, bits: u64) -> u32 {
-    if (entry & EXCEPTIONAL) != 0 && (entry & END) == 0 { return EXCEPTIONAL }
-    entry + (bits.to_u32() << 8) + bits.to_u32()
-}
+/// The entry for a bit pattern no code uses.
+priv fn no_entry(alphabet: Alphabet) -> u32 { if alphabet is .Dist { DIST_EXCEPTIONAL } else { EXCEPTIONAL } }
 
 /// Build the decode table for the canonical code `lens` describes, with a `root`-bit first level.
 /// Fails `Corrupt` when the code is over-subscribed, or incomplete in a way RFC 1951 doesn't
@@ -152,11 +167,11 @@ priv fn build_table(lens: [u8], alphabet: Alphabet, root: u64, mut table: [u32])
     if space < 32_768 {
         if used > 1 || (used == 1 && counts[1] != 1) { fail .Corrupt }
         if used == 0 && !(alphabet is .Dist) { fail .Corrupt }
-        for i in 0..(1u64 << root) { table[i] = EXCEPTIONAL }
+        for i in 0..(1u64 << root) { table[i] = no_entry(alphabet) }
         if used == 1 {
             for s in 0..lens.len() {
                 if lens[s] == 1 {
-                    let e = with_bits(symbol_entry(alphabet, s), 1)
+                    let e = entry(alphabet, s, 1)
                     let i: u64 = 0
                     while i < (1u64 << root) { table[i] = e; i += 2 }
                 }
@@ -168,6 +183,7 @@ priv fn build_table(lens: [u8], alphabet: Alphabet, root: u64, mut table: [u32])
     // Symbols sorted by code length, then value: canonical order.
     let next = [0u32; 17]
     for l in 1..16u64 { next[l + 1] = next[l] + counts[l] }
+    let firsts = next
     let sorted = [0u16; 320]
     for s in 0..lens.len() {
         let l = lens[s].to_u64() & 15
@@ -179,33 +195,25 @@ priv fn build_table(lens: [u8], alphabet: Alphabet, root: u64, mut table: [u32])
 
     // Codes are read low bit first, so walk them bit-reversed. Entries for short codes repeat;
     // rather than write each repeat, fill the first 2^len slots and double the table per length.
+    let codes = [0u16; 320]
     let code: u64 = 0
     let len: u64 = 1
     while counts[len & 15] == 0 { len += 1 }
     let filled: u64 = 1u64 << len
     let at: u64 = 0
     let total = used.to_u64()
-    while len <= root {
-        let n = counts[len & 15].to_u64()
-        for _ in 0..n {
-            let sym = sorted[at % 320].to_u64()
-            table[code] = with_bits(symbol_entry(alphabet, sym), len)
+    loop {
+        for _ in 0..counts[len & 15].to_u64() {
+            table[code] = entry(alphabet, sorted[at % 320].to_u64(), len)
+            codes[at % 320] = code.to_u16()
             at += 1
-            if at == total {
-                while len < root {
-                    for i in 0..filled { table[filled + i] = table[i] }
-                    filled *= 2
-                    len += 1
-                }
-                return
-            }
             code = next_reversed(code, len)
         }
+        if alphabet is .Litlen { add_pairs(sorted, codes, firsts, len, mut table) }
         len += 1
-        if len <= root {
-            for i in 0..filled { table[filled + i] = table[i] }
-            filled *= 2
-        }
+        if len > root { break }
+        for i in 0..filled { table[filled + i] = table[i] }
+        filled *= 2
     }
 
     // Longer codes go to subtables, one per root-bit prefix, each just big enough for its codes.
@@ -230,9 +238,9 @@ priv fn build_table(lens: [u8], alphabet: Alphabet, root: u64, mut table: [u32])
             }
             end = start + (1u64 << sub_bits)
             if end > table.len() { fail .Corrupt }
-            table[prefix] = (start.to_u32() << 16) | EXCEPTIONAL | SUBTABLE | (sub_bits.to_u32() << 8) | root.to_u32()
+            table[prefix] = (start.to_u32() << 16) | no_entry(alphabet) | SUBTABLE | (sub_bits.to_u32() << 6) | root.to_u32()
         }
-        let e = with_bits(symbol_entry(alphabet, sorted[at % 320].to_u64()), len - root)
+        let e = entry(alphabet, sorted[at % 320].to_u64(), len - root)
         let i = start + (code >> root)
         while i < end {
             table[i] = e
@@ -241,6 +249,43 @@ priv fn build_table(lens: [u8], alphabet: Alphabet, root: u64, mut table: [u32])
         at += 1
         left -= 1
         code = next_reversed(code, len)
+    }
+}
+
+/// Give every literal followed by another literal or a length an entry of its own, if their codes
+/// have `both` bits together. `sorted` and `codes` list the symbols and their codes by length;
+/// those of length `l` start at `firsts[l]`.
+@inline(never)
+@overflow(wrap)
+priv fn add_pairs(sorted: [u16; 320], codes: [u16; 320], firsts: [u32; 17], both: u64, mut table: [u32]) {
+    let len: u64 = 1
+    while len < both {
+        // Literals come before other symbols of the same length.
+        let begin = firsts[len & 15].to_u64()
+        let end = firsts[(len & 15) + 1].to_u64()
+        let second = firsts[(both - len) & 15].to_u64()
+        let second_end = firsts[((both - len) & 15) + 1].to_u64()
+        if begin < end && sorted[begin % 320] < 256 {
+            while second < second_end {
+                let sym = sorted[second % 320].to_u64()
+                let high = codes[second % 320].to_u64() << len
+                second += 1
+                if sym == 256 { continue }
+                let literal = sym < 256
+                let e = entry(.Litlen, sym, both - len)
+                let base = if literal { LITERAL | PAIR | (sym.to_u32() << 16) | both.to_u32() }
+                    else { e + (len.to_u32() << 6) + len.to_u32() + AFTER_LITERAL }
+                let shift: u32 = if literal { 8 } else { 22 }
+                let i = begin
+                while i < end {
+                    let first = sorted[i % 320].to_u32()
+                    if first > 255 { break }
+                    table[high | codes[i % 320].to_u64()] = base | (first << shift)
+                    i += 1
+                }
+            }
+        }
+        len += 1
     }
 }
 
@@ -255,16 +300,21 @@ priv fn next_reversed(code: u64, len: u64) -> u64 {
     (code & (bit - 1)) | bit
 }
 
-/// Decode until the stream ends or a buffer runs short. `final` says no input follows
-/// `input`. `base` is where this stream's history starts in `out`: a match that reaches before
-/// it is `Corrupt`.
-pub fn Decoder.run(
-    mut d: Decoder, input: [u8], mut at: u64, final: bool, mut out: [u8], mut pos: u64, base: u64,
-) -> Status fails { Error } {
-    let status = d.advance(input, mut at, final, mut out, mut pos, base)?
+/// Decode until the stream ends, the input runs short or the output buffer is full. `final` says no
+/// input follows `input`.
+pub fn Decoder.run(mut d: Decoder, input: [u8], mut at: u64, final: bool) -> Status fails { Error } {
+    if d.pos > OUT_SIZE - OUT_SLACK {
+        slide(mut d.out[0], d.pos - WINDOW)
+        d.pos = WINDOW
+    }
+    d.from = d.pos
+    let status = d.advance(input, mut at, final)?
     give_back(mut at, mut d.bits)
     status
 }
+
+/// Move the history to the front.
+priv fn slide(mut out: [u8], start: u64) { out.copy_within(0, start, WINDOW) }
 
 /// Return whole unread bytes from the bit buffer to the input. The caller may drop what lies
 /// before `at`, so nothing may be owed to it later.
@@ -275,9 +325,7 @@ priv fn give_back(mut at: u64, mut b: Bits) {
     b.buffer &= (1u64 << b.count) - 1
 }
 
-priv fn Decoder.advance(
-    mut d: Decoder, input: [u8], mut at: u64, final: bool, mut out: [u8], mut pos: u64, base: u64,
-) -> Status fails { Error } {
+priv fn Decoder.advance(mut d: Decoder, input: [u8], mut at: u64, final: bool) -> Status fails { Error } {
     loop {
         match d.stage {
             .Header => {
@@ -292,10 +340,10 @@ priv fn Decoder.advance(
                 read_header(mut d, input, mut at)?
             }
             .Stored => {
-                let n = std.num.min(d.stored_left, std.num.min(input.len() - at, out.len() - pos))
-                let _ = std.slice.copy_bytes(mut out[pos..pos + n], input[at..at + n])
+                let n = std.num.min(d.stored_left, std.num.min(input.len() - at, OUT_SIZE - d.pos))
+                let _ = std.slice.copy_bytes(mut d.out[0][d.pos..d.pos + n], input[at..at + n])
                 at += n
-                pos += n
+                d.pos += n
                 d.stored_left -= n
                 if d.stored_left == 0 { d.stage = .Header; continue }
                 if at == input.len() {
@@ -305,10 +353,11 @@ priv fn Decoder.advance(
                 return .NeedOutput
             }
             .Codes => {
-                let ended = decode_fast(input, mut at, mut d.bits, d.lit, d.dist, mut out, mut pos, base)?
+                let ended = decode_fast(input, mut at, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos)?
                 if ended { d.stage = .Header; continue }
+                if d.pos > OUT_SIZE - OUT_SLACK { return .NeedOutput }
                 if !final && input.len() - at < 64 { return .NeedInput }
-                match decode_careful(input, mut at, final, mut d.bits, d.lit, d.dist, mut out, mut pos, base)? {
+                match decode_careful(input, mut at, final, mut d.bits, d.lit[0], d.dist[0], mut d.out[0], mut d.pos)? {
                     .Done => { d.stage = .Header }
                     .NeedInput => return .NeedInput
                     .NeedOutput => return .NeedOutput
@@ -397,7 +446,7 @@ priv fn read_header(mut d: Decoder, input: [u8], mut at: u64) fails { Error } {
         if d.bits.count < 14 { refill(input, mut at, mut d.bits) }
         let e = pre[d.bits.buffer & 127]
         if (e & EXCEPTIONAL) != 0 { fail .Corrupt }
-        let _ = take(mut d.bits, (e & 15).to_u64())?
+        let _ = take(mut d.bits, (e & 63).to_u64())?
         let sym = (e >> 16) & 31
         if sym < 16 {
             lens[i % 320] = sym.to_u8()
@@ -427,10 +476,8 @@ priv fn read_header(mut d: Decoder, input: [u8], mut at: u64) fails { Error } {
 }
 
 priv fn load_tables(mut d: Decoder, lit_lens: [u8], dist_lens: [u8]) fails { Error } {
-    let lit = d.lit.view_of_mut()
-    build_table(lit_lens, .Litlen, LIT_BITS, mut lit)?
-    let dist = d.dist.view_of_mut()
-    build_table(dist_lens, .Dist, DIST_BITS, mut dist)?
+    build_table(lit_lens, .Litlen, LIT_BITS, mut d.lit[0])?
+    build_table(dist_lens, .Dist, DIST_BITS, mut d.dist[0])?
 }
 
 /// Decode while a wide refill and a wide copy can't leave either buffer. Returns whether the
@@ -441,68 +488,64 @@ priv fn load_tables(mut d: Decoder, lit_lens: [u8], dist_lens: [u8]) fails { Err
 @inline(never)
 @overflow(wrap)
 priv fn decode_fast(
-    input: [u8], mut at_io: u64, mut bits_io: Bits, lit: [u32], dist: [u32],
-    mut out: [u8], mut pos_io: u64, base: u64,
+    input: [u8], mut at_io: u64, mut bits_io: Bits, lit: [u32; 8_192], dist: [u32; 512],
+    mut out: [u8; 294_912], mut pos_io: u64,
 ) -> bool fails { Error } {
     let in_len = input.len()
-    let out_len = out.len()
-    if lit.len() < LIT_SIZE || dist.len() < DIST_SIZE { return false }
     if in_len < 32 { return false }
-    if out_len < OUT_SLACK { return false }
     let in_safe = in_len - 32
-    let out_safe = out_len - OUT_SLACK
+    let out_safe = OUT_SIZE - OUT_SLACK
     let at = at_io
     let pos = pos_io
     let buffer = bits_io.buffer
+    // Only the low 6 bits of `count` mean anything, so entries are subtracted whole.
     let count = bits_io.count
-    if at > in_safe || pos > out_safe || base > pos || count > 63 { return false }
+    if at > in_safe || pos > out_safe || count > 63 { return false }
 
     buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
     at += (63 - (count & 63)) >> 3
     count |= 56
     let e = lit[buffer & LIT_MASK]
     let ended = false
-    // Only the low 6 bits of `count` mean anything; entries are subtracted whole.
     while at <= in_safe && pos <= out_safe {
         buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
         at += (63 - (count & 63)) >> 3
         count |= 56
-        // Up to two literals of 11 bits, then a length of 20: 42 of the 56 bits.
+        let before = buffer
+        buffer >>= (e & 63).to_u64()
+        count -= e.to_u64()
+        // Up to two entries of 11 bits for literals, then a length of 20: 42 of the 56 bits.
         if (e & LITERAL) != 0 {
-            buffer >>= (e & 63).to_u64()
-            count -= (e & 63).to_u64()
-            let first = (e >> 16).to_u8()
+            std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
+            pos += 1 + ((e >> 24) & 1).to_u64()
             e = lit[buffer & LIT_MASK]
-            out[pos] = first
-            pos += 1
+            before = buffer
+            buffer >>= (e & 63).to_u64()
+            count -= e.to_u64()
             if (e & LITERAL) != 0 {
-                buffer >>= (e & 63).to_u64()
-                count -= (e & 63).to_u64()
-                let second = (e >> 16).to_u8()
+                std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
+                pos += 1 + ((e >> 24) & 1).to_u64()
                 e = lit[buffer & LIT_MASK]
-                out[pos] = second
-                pos += 1
+                before = buffer
+                buffer >>= (e & 63).to_u64()
+                count -= e.to_u64()
                 if (e & LITERAL) != 0 {
-                    buffer >>= (e & 63).to_u64()
-                    count -= (e & 63).to_u64()
-                    let third = (e >> 16).to_u8()
+                    std.bytes.store_u16_le_slice(mut out, pos, (e >> 8).to_u16())
+                    pos += 1 + ((e >> 24) & 1).to_u64()
                     e = lit[buffer & LIT_MASK]
-                    out[pos] = third
-                    pos += 1
                     continue
                 }
             }
         }
         if (e & EXCEPTIONAL) != 0 {
             if (e & SUBTABLE) != 0 {
-                buffer >>= LIT_BITS
-                count -= LIT_BITS
-                let sub = buffer & ((1u64 << ((e >> 8) & 15).to_u64()) - 1)
+                let sub = buffer & ((1u64 << ((e >> 6) & 15).to_u64()) - 1)
                 e = lit[((e >> 16).to_u64() + sub) & (LIT_SIZE - 1)]
+                before = buffer
+                buffer >>= (e & 63).to_u64()
+                count -= e.to_u64()
                 if (e & LITERAL) != 0 {
-                    buffer >>= (e & 63).to_u64()
-                    count -= (e & 63).to_u64()
-                    out[pos] = (e >> 16).to_u8()
+                    out[pos] = (e >> 8).to_u8()
                     pos += 1
                     e = lit[buffer & LIT_MASK]
                     continue
@@ -510,86 +553,92 @@ priv fn decode_fast(
             }
             if (e & EXCEPTIONAL) != 0 {
                 if (e & END) == 0 { fail .Corrupt }
-                buffer >>= (e & 63).to_u64()
-                count -= (e & 63).to_u64()
                 ended = true
                 break
             }
         }
-        let extra = buffer & ((1u64 << (e & 63).to_u64()) - 1)
-        let length = ((e >> 16).to_u64() + (extra >> ((e >> 8) & 15).to_u64())) & 511
-        buffer >>= (e & 63).to_u64()
-        count -= (e & 63).to_u64()
+        // Written whether or not it's there: the match overwrites it if not.
+        out[pos] = (e >> 22).to_u8()
+        pos += ((e >> 12) & 1).to_u64()
+        let extra = (before & ((1u64 << (e & 63).to_u64()) - 1)) >> ((e >> 6) & 15).to_u64()
+        let length = (((e >> 13) & 511).to_u64() + extra) & 511
 
         // A distance takes 28 bits, and the next turn's lookup 11 more.
-        if count < 39 {
+        if (count & 63) < 40 {
             buffer |= std.bytes.load_u64_le(input, at) << (count & 63)
             at += (63 - (count & 63)) >> 3
             count |= 56
         }
         let de = dist[buffer & DIST_MASK]
-        if (de & EXCEPTIONAL) != 0 {
+        if (de & DIST_EXCEPTIONAL) != 0 {
             if (de & SUBTABLE) == 0 { fail .Corrupt }
             buffer >>= DIST_BITS
             count -= DIST_BITS
-            let sub = buffer & ((1u64 << ((de >> 8) & 15).to_u64()) - 1)
-            de = dist[((de >> 16).to_u64() + sub) & (DIST_SIZE - 1)]
-            if (de & EXCEPTIONAL) != 0 { fail .Corrupt }
+            let sub = buffer & ((1u64 << ((de >> 6) & 15).to_u64()) - 1)
+            de = dist[(((de >> 16) & 0x7fff).to_u64() + sub) & (DIST_SIZE - 1)]
+            if (de & DIST_EXCEPTIONAL) != 0 { fail .Corrupt }
         }
-        let dextra = buffer & ((1u64 << (de & 63).to_u64()) - 1)
-        let distance = (de >> 16).to_u64() + (dextra >> ((de >> 8) & 15).to_u64())
+        let far = (buffer & ((1u64 << (de & 63).to_u64()) - 1)) >> ((de >> 6) & 15).to_u64()
+        let distance = (de >> 16).to_u64() + far
         buffer >>= (de & 63).to_u64()
-        count -= (de & 63).to_u64()
+        count -= de.to_u64()
         e = lit[buffer & LIT_MASK]
-        if distance > pos - base { fail .Corrupt }
         if distance > pos { fail .Corrupt }
         bgzip.copy.matched(mut out, pos, distance, length)
         pos += length
     }
     at_io = at
     pos_io = pos
-    bits_io = Bits { buffer, count }
+    bits_io = Bits { buffer, count: count & 63 }
     ended
 }
 
-/// One symbol at a time with every limit checked: the last bytes of a stream or a full buffer.
+/// One entry at a time with every limit checked: the last bytes of a stream.
 @overflow(wrap)
 priv fn decode_careful(
-    input: [u8], mut at: u64, final: bool, mut b: Bits, lit: [u32], dist: [u32],
-    mut out: [u8], mut pos: u64, base: u64,
+    input: [u8], mut at: u64, final: bool, mut b: Bits, lit: [u32; 8_192], dist: [u32; 512],
+    mut out: [u8; 294_912], mut pos: u64,
 ) -> Status fails { Error } {
     loop {
         if !final && input.len() - at < 16 { return .NeedInput }
-        if out.len() - pos < 258 { return .NeedOutput }
+        if OUT_SIZE - pos < OUT_SLACK { return .NeedOutput }
         refill(input, mut at, mut b)
         let e = lit[b.buffer & LIT_MASK]
-        if (e & SUBTABLE) != 0 {
+        if (e & LITERAL) == 0 && (e & EXCEPTIONAL) != 0 && (e & SUBTABLE) != 0 {
             let _ = take(mut b, LIT_BITS)?
-            let sub = b.buffer & ((1u64 << ((e >> 8) & 15).to_u64()) - 1)
+            let sub = b.buffer & ((1u64 << ((e >> 6) & 15).to_u64()) - 1)
             e = lit[((e >> 16).to_u64() + sub) & (LIT_SIZE - 1)]
         }
+        let bits = take(mut b, (e & 63).to_u64())?
         if (e & LITERAL) != 0 {
-            let _ = take(mut b, (e & 63).to_u64())?
-            out[pos] = (e >> 16).to_u8()
+            out[pos] = (e >> 8).to_u8()
             pos += 1
+            if (e & PAIR) != 0 {
+                out[pos] = (e >> 16).to_u8()
+                pos += 1
+            }
             continue
         }
         if (e & EXCEPTIONAL) != 0 {
             if (e & END) == 0 { fail .Corrupt }
-            let _ = take(mut b, (e & 63).to_u64())?
             return .Done
         }
-        let length = (e >> 16).to_u64() + (take(mut b, (e & 63).to_u64())? >> ((e >> 8) & 15).to_u64())
+        if (e & AFTER_LITERAL) != 0 {
+            out[pos] = (e >> 22).to_u8()
+            pos += 1
+        }
+        let length = ((e >> 13) & 511).to_u64() + (bits >> ((e >> 6) & 15).to_u64())
         refill(input, mut at, mut b)
         let de = dist[b.buffer & DIST_MASK]
-        if (de & SUBTABLE) != 0 {
+        if (de & DIST_EXCEPTIONAL) != 0 && (de & SUBTABLE) != 0 {
             let _ = take(mut b, DIST_BITS)?
-            let sub = b.buffer & ((1u64 << ((de >> 8) & 15).to_u64()) - 1)
-            de = dist[((de >> 16).to_u64() + sub) & (DIST_SIZE - 1)]
+            let sub = b.buffer & ((1u64 << ((de >> 6) & 15).to_u64()) - 1)
+            de = dist[(((de >> 16) & 0x7fff).to_u64() + sub) & (DIST_SIZE - 1)]
         }
-        if (de & EXCEPTIONAL) != 0 { fail .Corrupt }
-        let distance = (de >> 16).to_u64() + (take(mut b, (de & 63).to_u64())? >> ((de >> 8) & 15).to_u64())
-        if distance > pos - base { fail .Corrupt }
+        if (de & DIST_EXCEPTIONAL) != 0 { fail .Corrupt }
+        let far = take(mut b, (de & 63).to_u64())? >> ((de >> 6) & 15).to_u64()
+        let distance = (de >> 16).to_u64() + far
+        if distance > pos { fail .Corrupt }
         for i in 0..length { out[pos + i] = out[pos + i - distance] }
         pos += length
     }

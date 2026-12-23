@@ -1,9 +1,8 @@
 /// Decompressing: any number of gzip members and Zstandard frames, one after another.
 namespace bgzip.stream
 
-/// Buffer sizes. Each output buffer is written out as it fills, so it should fit a core's cache.
 priv const IN_BUF: u64 = 262_144
-priv const GZIP_OUT: u64 = 262_144
+/// Output is written out in pieces of about this size, so that they're still in a core's cache.
 priv const ZSTD_OUT: u64 = 262_144
 
 /// An input buffer large enough for `decompress`.
@@ -70,8 +69,7 @@ priv fn decode(mut input: Input, mut output: Output, window_log: u64) -> End nee
         match format {
             .Gzip => {
                 if gunzip.len() == 0 { gunzip.push(bgzip.inflate.Decoder.new()) }
-                if out.len() < GZIP_OUT { out = std.Vec.zeroed_u8(GZIP_OUT) }
-                gzip_member(mut gunzip[0], mut input, mut output, mut out)?
+                gzip_member(mut gunzip[0], mut input, mut output)?
             }
             .Zstd => {
                 if unzstd.len() == 0 { unzstd.push(bgzip.zstd.Decoder.new()) }
@@ -91,7 +89,7 @@ priv fn decode(mut input: Input, mut output: Output, window_log: u64) -> End nee
 }
 
 priv fn gzip_member(
-    mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>,
+    mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output,
 ) needs { std.os.Libc } fails { Fault } {
     loop {
         let header = try { bgzip.gzip.parse_header(input.buf.view_of()[input.at..input.len])? } catch {
@@ -108,24 +106,18 @@ priv fn gzip_member(
     d.reset()
     let crc: u32 = 0
     let size: u64 = 0
-    let pos: u64 = 0
     loop {
-        let from = pos
         let data = input.buf.view_of()[0..input.len]
-        let status = try { d.run(data, mut input.at, input.ended, mut out, mut pos, 0)? } catch {
+        let status = try { d.run(data, mut input.at, input.ended)? } catch {
             e => fail .Inflate { error: e }
         }
-        crc = std.hash.crc32_from(crc, out[from..pos])
-        size += pos - from
-        output.write(out[from..pos])?
+        crc = std.hash.crc32_from(crc, d.fresh())
+        size += d.fresh().len()
+        output.write(d.fresh())?
         match status {
             .Done => { break }
             .NeedInput => { input.need(input.len - input.at + 1)? }
-            .NeedOutput => {
-                let keep = std.num.min<u64>(pos, bgzip.inflate.WINDOW)
-                out.copy_within(0, pos - keep, keep)
-                pos = keep
-            }
+            .NeedOutput => {}
         }
     }
     input.need(8)?

@@ -47,22 +47,16 @@ priv fn deflate(data: [u8], name: str, level: u64) needs { std.sys.Stdio } fails
         pack = std.num.min<u64>(pack, std.perf.now_ns() - t)
     }
     let d = bgzip.inflate.Decoder.new()
-    let window = std.Vec.zeroed_u8(32_768 + 524_288)
     let unpack: u64 = std.u64.MAX
     for _ in 0..3u64 {
         let t = std.perf.now_ns()
         d.reset()
         let crc: u32 = 0
         let at: u64 = 0
-        let pos: u64 = 0
-        let from: u64 = 0
         loop {
-            let status = d.run(out[0..size], mut at, true, mut window, mut pos, 0)?
-            crc = std.hash.crc32_from(crc, window[from..pos])
+            let status = d.run(out[0..size], mut at, true)?
+            crc = std.hash.crc32_from(crc, d.fresh())
             if status is .Done { break }
-            window.copy_within(0, pos - 32_768, 32_768)
-            pos = 32_768
-            from = pos
         }
         unpack = std.num.min<u64>(unpack, std.perf.now_ns() - t)
         assert crc == want
