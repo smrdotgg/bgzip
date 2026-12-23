@@ -3,7 +3,7 @@ c = collections.Counter(); t = collections.Counter(); last = None
 for line in sys.stdin:
     w = line.split()
     if not w: continue
-    tid, sym = w[0], (w[1] if len(w) > 1 else "?")
+    tid, sym = w[0], (w[2] if len(w) > 2 else "?")
     if "$" in sym: sym = sym.split("$")[1].replace("bgzip_bgzip.", "")
     c[tid, sym] += 1; t[tid] += 1
 n = sum(t.values()) or 1
