@@ -28,9 +28,35 @@ pub fn detect(mut input: Input) -> Option<Format> needs { std.os.Libc } fails { 
     .None
 }
 
+/// Decompress all of `input`. With `threaded`, another thread does the writing.
 pub fn decompress(
-    mut input: Input, mut output: Output, window_log: u64,
-) -> End needs { std.os.Libc } fails { Fault } {
+    mut input: Input, mut output: Output, window_log: u64, threaded: bool,
+) -> End needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let .Some(fd) = output.fd else { return decode(mut input, mut output, window_log)? }
+    if !threaded { return decode(mut input, mut output, window_log)? }
+    let full: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
+    let spare: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
+    for _ in 0..PIECES { let _ = spare.send(Piece { data: [], len: 0 }) }
+    let total: u64 = 0
+    let result: Result<End, Fault> = scope {
+        let writer = fork { write_pieces(fd, full, spare)? }
+        let piped = Output { fd: .None, total: 0, pipe: .Some(Pipe { full, spare }) }
+        let decoded: Result<End, Fault> = try { .Ok(decode(mut input, mut piped, window_log)?) } catch { e => .Err(e) }
+        total = piped.total
+        full.close()
+        // If both failed, writing did so first.
+        match std.tasks.Task.join(move writer) {
+            .Ok(_) => decoded,
+            .Err(e) => .Err(e),
+        }
+    }
+    std.sync.Channel.release(move full)
+    std.sync.Channel.release(move spare)
+    output.total += total
+    match result { .Ok(end) => end, .Err(e) => fail e }
+}
+
+priv fn decode(mut input: Input, mut output: Output, window_log: u64) -> End needs { std.os.Libc } fails { Fault } {
     let .Some(first) = detect(mut input)? else {
         // A stream cut inside its first four bytes is short rather than foreign.
         if input.ended && input.len == input.at { fail .Truncated }

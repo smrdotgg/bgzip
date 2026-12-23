@@ -88,13 +88,32 @@ pub fn Input.fill(mut i: Input, mut into: [u8]) -> u64 needs { std.os.Libc } fai
 pub struct Output {
     priv fd: Option<i32>
     pub total: u64
+    /// The way to the thread that writes, if there is one.
+    priv pipe: Option<Pipe>
 }
 
-pub fn Output.new(fd: Option<i32>) -> Output { Output { fd, total: 0 } }
+/// Data on its way to a writing thread, and the buffers it came in on their way back.
+priv struct Pipe { full: view std.sync.Channel<Piece>, spare: view std.sync.Channel<Piece> }
+
+/// The first `len` bytes of `data` are to be written.
+priv struct Piece { data: Vec<u8>, len: u64 }
+
+/// Bytes per piece, and how many go around. Together they should fit a core's own cache.
+priv const PIECE: u64 = 393_216
+priv const PIECES: u64 = 3
+
+pub fn Output.new(fd: Option<i32>) -> Output { Output { fd, total: 0, pipe: .None } }
 
 pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc } fails { Fault } {
     o.total += data.len()
-    let .Some(fd) = o.fd else { return }
+    if o.pipe is .Some(p) {
+        p.put(data)?
+    } else if o.fd is .Some(fd) {
+        write_all(fd, data)?
+    }
+}
+
+priv fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { Fault } {
     let at: u64 = 0
     while at < data.len() {
         at += try { std.os.Libc.write(fd, data[at..data.len()])?.to_u64() } catch {
@@ -103,5 +122,31 @@ pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc } fails { Fau
                 fail .Write { kind: std.sys.io_of(code, "").kind }
             }
         }
+    }
+}
+
+/// Hand `data` to the writing thread.
+priv fn Pipe.put(p: Pipe, data: [u8]) fails { Fault } {
+    let at: u64 = 0
+    while at < data.len() {
+        // No more buffers come back once the writer has failed. Its own fault is the one to report.
+        let piece = try { p.spare.recv()? } catch { _ => fail .Write { kind: .BrokenPipe } }
+        if piece.data.len() == 0 { piece.data = std.Vec.zeroed_u8(PIECE) }
+        piece.len = std.num.min<u64>(data.len() - at, PIECE)
+        let _ = std.slice.copy_bytes(mut piece.data[0..piece.len], data[at..at + piece.len])
+        at += piece.len
+        let _ = p.full.send(move piece)
+    }
+}
+
+/// Write what comes through `full` until it's closed.
+priv fn write_pieces(
+    fd: i32, full: std.sync.Channel<Piece>, spare: std.sync.Channel<Piece>,
+) needs { std.os.Libc } fails { Fault } {
+    defer spare.close()
+    loop {
+        let piece = try { full.recv()? } catch { _ => return }
+        write_all(fd, piece.data.view_of()[0..piece.len])?
+        let _ = spare.send(move piece)
     }
 }
