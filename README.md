@@ -46,7 +46,8 @@ bgzip -b big.tar            # time compression and decompression in memory
 ```
 
 gzip has levels 0 to 9 and Zstandard 1 to 12. Compression uses every CPU, or as many threads as
-`-p` says, and the output is the same for any number of threads. `bgzip --help` lists the rest.
+`-p` says, and the output is the same for any number of threads. Uncompressing uses one thread, and
+one more to write unless `-p 1` is given. `bgzip --help` lists the rest.
 
 ## Benchmarks
 

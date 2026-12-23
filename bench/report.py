@@ -100,7 +100,7 @@ mean nothing. Only compare numbers within one table: each table comes from a dif
 ## Whole commands
 
 Each command reads a file and writes to a file in memory. `×` is relative to the first tool of the
-same level. When uncompressing, pigz and zstd use extra threads for reading and writing.
+same level. When uncompressing, all but GNU gzip use extra threads for reading or writing.
 """
     second = """## Libraries
 

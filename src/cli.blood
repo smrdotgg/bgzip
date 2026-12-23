@@ -13,7 +13,7 @@ Compress or uncompress FILEs in place, as gzip (default) or Zstandard.
   -c, --stdout        write to standard output, keep the files
   -k, --keep          keep the files
   -f, --force         overwrite files, and follow links
-  -p, --threads N     compress on N threads (default: one per CPU)
+  -p, --threads N     use up to N threads (default: one per CPU)
   -t, --test          check compressed files
   -l, --list          list sizes of compressed files
   -r, --recursive     work on the files in directories
