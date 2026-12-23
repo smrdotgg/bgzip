@@ -1,16 +1,30 @@
 /// Finding matches: what each strategy remembers of the data so far.
 namespace bgzip.zstd
 
-/// Sixteen earlier positions with the same hash.
-priv const LANE: u64 = 16
+/// Entries in a line of a row.
+priv const LANE: u64 = 15
 
 /// The furthest back a sequence can say. See `pack_seq`.
 priv const MAX_DISTANCE: u64 = (1 << 28) - 8
 
-/// A group of positions, all in one line of the caches.
+/// Fifteen earlier positions, all in one line of the caches because each row is far from the last.
+/// Entry `i` has a byte of its hash in byte `i`, to compare all at once, and the low three bytes of
+/// its position from byte `16 + 3 * i`. Byte 15 of a row's first line says which entry is the
+/// newest. Older ones follow it, wrapping around.
 @align(64)
 @derive(Copy)
-priv struct Row { at: [u32; 16] }
+priv struct Line { b: [u8; 64] }
+
+priv const NEWEST: u64 = 15
+
+/// A byte that means nothing. See `call_row`.
+priv const SPARE: u64 = 63
+
+/// How many positions ahead `call_row` works.
+priv const AHEAD: u64 = 8
+
+/// The furthest back `Row` looks. Any further and three bytes couldn't tell an old position from a new one.
+priv const ROW_REACH: u64 = (1 << 24) - (1 << 16)
 
 pub struct Finder {
     priv params: Params
@@ -18,17 +32,10 @@ pub struct Finder {
     /// `Fast` and `Double`: the last position seen for each hash. 0 stands for "none" but needs
     /// no special care, because every candidate's bytes are compared anyway.
     priv heads: Vec<u32>
-    /// `Row`: groups of positions, with one byte of hash each to compare all at once.
-    priv rows: Vec<Row>
-    priv tags: Vec<[u8; 16]>
-    /// The newest entry of each row. Older ones follow it, wrapping around.
-    priv newest: Vec<u8>
-    /// The first position `Row` hasn't entered yet, and the hashes of that and the next few, each at
-    /// its position modulo `AHEAD`.
+    /// `Row`: groups of positions with the same hash, each `row_lanes` lines.
+    priv lines: Vec<Line>
+    /// The first position `Row` hasn't entered yet.
     priv next: u64
-    priv hashes: [u32; 8]
-    /// Means nothing: a place to put what's loaded early.
-    priv touched: u32
     /// The two offsets used last.
     priv rep0: u64
     priv rep1: u64
@@ -41,35 +48,31 @@ pub fn Finder.new(params: Params) -> Finder {
         .Double => (1u64 << params.hash_log) + (1u64 << params.short_log),
         .Row => 0,
     }
-    let lanes: u64 = if params.strategy is .Row { (1u64 << params.hash_log) / LANE } else { 0 }
-    let rows = if lanes == 0 { 0 } else { lanes / row_lanes(params) }
+    let lines: u64 = if params.strategy is .Row { (1u64 << params.hash_log) / 16 } else { 0 }
     Finder {
-        params, window: std.num.min<u64>(1u64 << params.window_log, MAX_DISTANCE), heads: std.Vec.filled<u32>(heads, 0),
-        rows: std.Vec.filled<Row>(lanes, Row { at: [0; 16] }), tags: std.Vec.filled<[u8; 16]>(lanes, [0; 16]),
-        newest: std.Vec.zeroed_u8(rows), next: 0, hashes: [0; 8], touched: 0, rep0: 1, rep1: 4,
+        params, window: std.num.min<u64>(1u64 << params.window_log, if params.strategy is .Row { ROW_REACH } else { MAX_DISTANCE }), heads: std.Vec.filled<u32>(heads, 0),
+        lines: std.Vec.filled<Line>(lines, Line { b: [0; 64] }), next: 0, rep0: 1, rep1: 4,
     }
 }
 
 @overflow(wrap)
 priv fn row_lanes(p: Params) -> u64 { if p.search_log <= 4 { 1 } else if p.search_log == 5 { 2 } else { 4 } }
 
-/// Bits of hash that say which row an entry goes to, and 8 more for its tag.
+/// Bits of hash that say which row an entry goes to, and 8 more to keep with it.
 @overflow(wrap)
-priv fn row_bits(p: Params) -> u64 { p.hash_log - (LANE * row_lanes(p)).trailing_zeros() + 8 }
+priv fn row_bits(p: Params) -> u64 { p.hash_log - (16 * row_lanes(p)).trailing_zeros() + 8 }
 
 /// Forget everything, then remember the part of the window before `start`.
 @overflow(wrap)
 pub fn Finder.begin(mut f: Finder, data: [u8], start: u64, end: u64) {
     std.slice.fill(mut f.heads.view_of_mut(), 0)
-    std.slice.fill(mut f.rows.view_of_mut(), Row { at: [0; 16] })
-    std.slice.fill(mut f.tags.view_of_mut(), [0; 16])
-    std.slice.fill(mut f.newest.view_of_mut(), 0)
+    std.slice.fill(mut f.lines.view_of_mut(), Line { b: [0; 64] })
     f.rep0 = 1
     f.rep1 = 4
     let from = start - std.num.min<u64>(start, f.window)
-    let p = f.params
-    if p.strategy is .Row { f.go_to(data, from, row_bits(p), 64 - 8 * p.min_match) }
+    f.next = from
     if start < 16 || end < 16 { return }
+    let p = f.params
     match p.strategy {
         .Fast => {
             let heads = f.heads.view_of_mut()
@@ -367,76 +370,69 @@ priv fn parse_double(mut f: Finder, data: [u8], from: u64, start: u64, end: u64,
     anchor
 }
 
+/// Which line of its row an entry is in, and where in that line.
+@inline(always)
+@overflow(wrap)
+priv fn split_slot(slot: u64, lanes: u64) -> (u64, u64) { if lanes == 1 { (0, slot) } else { (slot / LANE, slot % LANE) } }
+
 /// Put `at` into its row in place of the oldest entry.
 @inline(always)
 @overflow(wrap)
-priv fn put_row(mut rows: [Row], mut tags: [[u8; 16]], mut newest: [u8], row: u64, tag: u8, lanes: u64, at: u64) {
-    let slot = (newest[row].to_u64() - 1) & (lanes * LANE - 1)
-    newest[row] = slot.to_u8()
-    let lane = row * lanes + slot / LANE
-    tags[lane][slot % LANE] = tag
-    rows[lane].at[slot % LANE] = at.to_u32()
+priv fn put_row(mut lines: [Line], row: u64, tag: u8, lanes: u64, at: u64) {
+    let newest = lines[row * lanes].b[NEWEST].to_u64()
+    let slot = (if newest == 0 { lanes * LANE } else { newest }) - 1
+    lines[row * lanes].b[NEWEST] = slot.to_u8()
+    let (k, i) = split_slot(slot, lanes)
+    let line = row * lanes + k
+    lines[line].b[i] = tag
+    // This shares its last byte with the next entry.
+    let beside = std.bytes.load_u32_le(lines[line].b, 16 + 3 * i) & 0xff00_0000
+    std.bytes.store_u32_le_slice(mut lines[line].b, 16 + 3 * i, beside | (at.to_u32() & 0xff_ffff))
 }
 
-/// How many positions ahead to hash.
-priv const AHEAD: u64 = 8
-
-/// The hash of `at`, the next position to enter. Rows are seldom in the fastest caches, so this
-/// also loads from the row of a later position. The processor then fetches it during other work.
+/// Have the row of a position further on brought into the fastest cache, by writing where it doesn't
+/// matter. The processor goes on with other work meanwhile, which it wouldn't after a load.
 @inline(always)
 @overflow(wrap)
-priv fn next_hash(
-    mut hashes: [u32; 8], mut touched: u32, rows: [Row], tags: [[u8; 16]], data: [u8], at: u64, lanes: u64, bits: u64, shift: u64,
-) -> u64 {
-    if at + AHEAD + 8 > data.len() { return hash_at(data, at, shift, bits) }
-    let h = hashes[at % AHEAD]
-    let later = hash_at(data, at + AHEAD, shift, bits)
-    hashes[at % AHEAD] = later.to_u32()
-    let lane = (later >> 8) * lanes
-    touched ^= rows[lane].at[0] ^ tags[lane][0].to_u32()
-    h.to_u64()
-}
-
-/// Make `at` the next position to enter.
-@overflow(wrap)
-priv fn Finder.go_to(mut f: Finder, data: [u8], at: u64, bits: u64, shift: u64) {
-    f.next = at
-    for i in at..at + AHEAD {
-        if i + 8 <= data.len() { f.hashes[i % AHEAD] = hash_at(data, i, shift, bits).to_u32() }
-    }
+priv fn call_row(mut lines: [Line], data: [u8], at: u64, lanes: u64, bits: u64, shift: u64) {
+    if AHEAD == 0 || at + AHEAD + 8 > data.len() { return }
+    let row = hash_at(data, at + AHEAD, shift, bits) >> 8
+    for k in 0..lanes { lines[row * lanes + k].b[SPARE] = 0 }
 }
 
 /// Enter every position before `to` that isn't in a row yet. Only the ends of a long stretch
 /// are worth it.
+@inline(never)
 @overflow(wrap)
 pub fn Finder.enter(mut f: Finder, data: [u8], to: u64) {
     if to > data.len() - 8 { return }
     let at = f.next
     if to > at + 384 && at != 0 {
         f.enter_all(data, at, at + 96)
-        f.go_to(data, to - 32, row_bits(f.params), 64 - 8 * f.params.min_match)
+        at = to - 32
     }
-    f.enter_all(data, f.next, to)
+    f.enter_all(data, at, to)
     f.next = std.num.max<u64>(to, f.next)
 }
 
-@inline(never)
+@inline(always)
 @overflow(wrap)
 priv fn Finder.enter_all(mut f: Finder, data: [u8], from: u64, to: u64) {
-    let lanes = row_lanes(f.params)
     let bits = row_bits(f.params)
     let shift = 64 - 8 * f.params.min_match
-    let rows = f.rows.view_of_mut()
-    let tags = f.tags.view_of_mut()
-    let newest = f.newest.view_of_mut()
-    let hashes = f.hashes
-    let touched = f.touched
+    let lanes = row_lanes(f.params)
+    let lines = f.lines.view_of_mut()
+    if lanes == 1 { enter_rows(mut lines, data, from, to, 1, bits, shift) } else { enter_rows(mut lines, data, from, to, lanes, bits, shift) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enter_rows(mut lines: [Line], data: [u8], from: u64, to: u64, lanes: u64, bits: u64, shift: u64) {
     for at in from..to {
-        let h = next_hash(mut hashes, mut touched, rows, tags, data, at, lanes, bits, shift)
-        put_row(mut rows, mut tags, mut newest, h >> 8, (h & 255).to_u8(), lanes, at)
+        call_row(mut lines, data, at, lanes, bits, shift)
+        let h = hash_at(data, at, shift, bits)
+        put_row(mut lines, h >> 8, (h & 255).to_u8(), lanes, at)
     }
-    f.hashes = hashes
-    f.touched = touched
 }
 
 @derive(Copy)
@@ -472,48 +468,55 @@ priv fn search_4(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, bits: 
 @overflow(wrap)
 priv fn row_search(mut f: Finder, data: [u8], at: u64, end: u64, best: u64, lanes: u64, bits: u64, shift: u64) -> Hit {
     if f.next < at { f.enter(data, at) }
-    let is_next = f.next == at
-    let rows = f.rows.view_of_mut()
-    let tags = f.tags.view_of_mut()
-    let newest = f.newest.view_of_mut()
+    let lines = f.lines.view_of_mut()
     let window = f.window
-    let h = if is_next { next_hash(mut f.hashes, mut f.touched, rows, tags, data, at, lanes, bits, shift) } else { hash_at(data, at, shift, bits) }
+    call_row(mut lines, data, at, lanes, bits, shift)
+    let h = hash_at(data, at, shift, bits)
     let row = h >> 8
     let tag = (h & 255).to_u8()
     let want = std.simd.u8x16.splat(tag)
     let entries = lanes * LANE
     let mask: u64 = 0
     for k in 0..lanes {
-        let hits: u32 = (std.simd.u8x16.load(tags[row * lanes + k], 0) == want).bitmask()
-        mask |= hits.to_u64() << (LANE * k)
+        let hits: u32 = (std.simd.u8x16.load(lines[row * lanes + k].b, 0) == want).bitmask()
+        mask |= (hits & 0x7fff).to_u64() << (LANE * k)
     }
-    let first = newest[row].to_u64()
+    let newest = lines[row * lanes].b[NEWEST].to_u64()
     // Rotate so that bit 0 is the newest entry.
-    if entries == 64 {
-        mask = mask.rotate_right(first)
-    } else {
-        mask = ((mask >> first) | (mask << (entries - first))) & ((1u64 << entries) - 1)
-    }
-    let found = Hit { length: best, distance: 0 }
+    mask = ((mask >> newest) | (mask << (entries - newest))) & ((1u64 << entries) - 1)
+    // The length of the best match in the upper half, its position in the lower. The larger of two
+    // is the longer one, and of the same length the nearer one.
+    let none = best << 32 | 0xffff_ffff
+    let found = none
+    let bytes = std.simd.u8x16.load(data, at)
     let tries = 1u64 << f.params.search_log
     while mask != 0 && tries > 0 {
-        let slot = (first + mask.trailing_zeros()) & (entries - 1)
+        let slot = newest + mask.trailing_zeros()
+        slot = if slot >= entries { slot - entries } else { slot }
         mask &= mask - 1
         tries -= 1
-        let old = rows[row * lanes + slot / LANE].at[slot % LANE].to_u64()
-        let distance = at - old
-        if distance > window || old >= at { break }
-        let tail = at + found.length - 3
-        if tail + 4 > end { break }
-        if !same4(data, tail, tail - distance) { continue }
-        let n = match_length(data, at, distance, 0, end)
-        if n > found.length { found = Hit { length: n, distance } }
+        let (k, i) = split_slot(slot, lanes)
+        let low = std.bytes.load_u32_le(lines[row * lanes + k].b, 16 + 3 * i).to_u64()
+        let distance = (at - low) & 0xff_ffff
+        // 0 is `at` itself, which wraps to more than any window.
+        if distance - 1 >= window { break }
+        let old = at - distance
+        // Most differ within sixteen bytes, but where is hard to predict, so don't branch on that.
+        let same: u32 = (std.simd.u8x16.load(data, old) == bytes).bitmask()
+        let n = (same + 1).trailing_zeros().to_u64()
+        if n == 16 {
+            let tail = at + std.num.max<u64>(found >> 32, 15) - 3
+            if tail + 4 > end { break }
+            if !same4(data, tail, tail - distance) { continue }
+            n = match_length(data, at, distance, 16, end)
+        }
+        found = std.num.max<u64>(found, n << 32 | old)
     }
-    if is_next {
-        put_row(mut rows, mut tags, mut newest, row, tag, lanes, at)
+    if f.next == at {
+        put_row(mut lines, row, tag, lanes, at)
         f.next = at + 1
     }
-    found
+    if found == none { Hit { length: best, distance: 0 } } else { Hit { length: found >> 32, distance: at - (found & 0xffff_ffff) } }
 }
 
 @inline(always)
@@ -575,10 +578,12 @@ priv fn parse_lazy(mut f: Finder, data: [u8], from: u64, start: u64, end: u64, m
                     cost = 0
                 }
             }
-            let hit = search(mut f, data, ip, end, 3, lanes, bits, shift)
+            // Only a match longer than `least` can be worth more than what's found so far.
+            let bar = length.to_i64() * 4 - cost + (if second { 7 } else { 4 })
+            let least = std.num.max<i64>(bar / 4, 3).to_u64()
+            let hit = search(mut f, data, ip, end, least, lanes, bits, shift)
             if hit.distance != 0 {
-                let bar: i64 = if second { 7 } else { 4 }
-                if hit.length.to_i64() * 4 - offset_cost(hit.distance, 0) > length.to_i64() * 4 - cost + bar {
+                if hit.length.to_i64() * 4 - offset_cost(hit.distance, 0) > bar {
                     length = hit.length
                     distance = hit.distance
                     at = ip
