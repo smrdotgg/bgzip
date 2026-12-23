@@ -13,6 +13,10 @@ on:
         default: ""
       rounds:
         default: "3"
+      commands:
+        description: Also time whole commands against GNU gzip, pigz and zstd
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -84,3 +88,39 @@ jobs:
             result.md
             bench.json
           if-no-files-found: ignore
+  commands:
+    needs: corpus
+    if: inputs.commands
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - uses: ./.github/actions/setup-rivals
+      - uses: actions/cache/restore@v4
+        with:
+          path: bench/corpus
+          key: silesia-1
+          fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: bench/rivals
+          key: rivals-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
+      - run: bench/fetch.sh rivals
+      - run: blood build -o build/bgzip
+      - run: |
+          { echo "### Commands, $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
+            python3 bench/commands.py --rounds "$ROUNDS" bench/corpus/silesia.tar; } | tee result.md
+          cat result.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: commands-${{ matrix.os }}
+          path: |
+            result.md
+            commands.json

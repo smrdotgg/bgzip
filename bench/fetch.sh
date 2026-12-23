@@ -1,6 +1,6 @@
 #!/bin/sh
 # Get what the benchmarks need: `fetch.sh corpus` for the Silesia corpus, `fetch.sh rivals` for
-# the C libraries that `bgzip` is measured against.
+# the C libraries and the `zstd` command that `bgzip` is measured against.
 set -eu
 cd "$(dirname "$0")"
 
@@ -20,12 +20,14 @@ corpus() {
 }
 
 rivals() {
-    [ ! -x rivals/rivals ] || return 0
+    [ ! -x rivals/rivals ] || [ ! -x rivals/zstd ] || return 0
     src=$(mktemp -d)
     git clone -q --depth 1 -b v1.27 https://github.com/ebiggers/libdeflate "$src/libdeflate"
     git clone -q --depth 1 -b v1.5.7 https://github.com/facebook/zstd "$src/zstd"
     make -s -C "$src/zstd/lib" libzstd.a -j4
+    make -s -C "$src/zstd/programs" zstd -j4
     mkdir -p rivals
+    cp "$src/zstd/programs/zstd" rivals/zstd
     cc -O3 -I"$src/libdeflate" -I"$src/zstd/lib" rivals.c "$src"/libdeflate/lib/*.c \
         "$src"/libdeflate/lib/*/*.c "$src/zstd/lib/libzstd.a" -o rivals/rivals
     rm -rf "$src"
