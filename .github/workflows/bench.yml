@@ -17,6 +17,9 @@ on:
         description: Also time whole commands against the other programs
         type: boolean
         default: false
+      only:
+        description: Only this task of the commands, pack or unpack
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -124,7 +127,7 @@ jobs:
           also=()
           for ref in $BASE; do also+=(--also "$ref=build/other-$ref"); done
           { echo "### Commands, $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
-            python3 bench/commands.py --rounds "$ROUNDS" "${also[@]}" bench/corpus/silesia.tar; } | tee result.md
+            python3 bench/commands.py ${{ inputs.only && format('--only {0}', inputs.only) }} --rounds "$ROUNDS" "${also[@]}" bench/corpus/silesia.tar; } | tee result.md
           cat result.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

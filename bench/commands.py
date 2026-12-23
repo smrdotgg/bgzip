@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time whole commands on one file: commands.py [--rounds N] [--also NAME=PATH]... FILE.
+"""Time whole commands on one file: commands.py [--rounds N] [--only TASK] [--also NAME=PATH]... FILE.
 
 Every tool reads FILE and writes to a file in memory. Tools take turns within each round, so a slow
 spell on a shared machine hits all of them; the best round counts. What takes longer than SLOW seconds
@@ -7,7 +7,7 @@ only runs once. For decompression all tools read
 the same file, made by GNU gzip or zstd, and what they write is compared with FILE. What they compress
 is uncompressed once and compared too. Prints Markdown tables and writes the numbers to commands.json.
 BGZIP and ZSTD name the programs to use; `--also` adds another build of bgzip. The programs that
-`fetch.sh tools` gets take part if they're there.
+`fetch.sh tools` gets take part if they're there. TASK is `pack` or `unpack`.
 """
 import argparse
 import filecmp
@@ -95,6 +95,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("file")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--only", choices=("pack", "unpack"))
     parser.add_argument("--also", action="append", default=[])
     args = parser.parse_args()
     OURS.extend(a.split("=", 1) for a in args.also)
@@ -108,7 +109,7 @@ def main():
         run(["gzip", "-c", "-6"], source, os.path.join(tmp, "gzip"))
         run([ZSTD, "-qc", "-3"], source, os.path.join(tmp, "zstd"))
         for _ in range(rounds):
-            for *key, command in compressors():
+            for *key, command in compressors() if args.only != "unpack" else ():
                 key = ("pack", *key)
                 if seconds.get(key, 0) > SLOW:
                     continue
@@ -117,7 +118,7 @@ def main():
                     run(["gzip", "-dc"] if key[1] == "gzip" else [ZSTD, "-qdc"], packed, out)
                     assert filecmp.cmp(source, out, shallow=False), f"{key} packed it wrong"
                 sizes[key] = os.path.getsize(packed)
-            for form, level, tool, command in decompressors():
+            for form, level, tool, command in decompressors() if args.only != "pack" else ():
                 key = ("unpack", form, level, "", tool)
                 seconds[key] = min(run(command, os.path.join(tmp, form), out), seconds.get(key, 1e9))
                 assert filecmp.cmp(source, out, shallow=False), f"{tool} got {form} wrong"

@@ -121,7 +121,7 @@ priv fn check_zip(mut input: Input) -> Vec<u8> needs { std.os.Libc } fails { Fau
 /// Uncompress the first member of a zip archive.
 priv fn zip_member(
     mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output, mut end: End,
-) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+) needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     let head = check_zip(mut input)?
     let deflated = std.bytes.load_u16_le(head, 8) == 8
     let crc = std.bytes.load_u32_le(head, 14)
@@ -129,7 +129,7 @@ priv fn zip_member(
     let size = std.bytes.load_u32_le(head, 22)
     let sizes_follow = (std.bytes.load_u16_le(head, 6) & 8) != 0
     skip(mut input, ZIP_HEADER + std.bytes.load_u16_le(head, 26).to_u64() + std.bytes.load_u16_le(head, 28).to_u64())?
-    let got = if deflated { inflate(mut d, mut input, mut output)? } else { stored(mut input, mut output, packed.to_u64())? }
+    let got = if deflated { inflate(mut d, mut input, mut output, 1)? } else { stored(mut input, mut output, packed.to_u64())? }
     if sizes_follow {
         input.need(16)?
         // The signature is optional.

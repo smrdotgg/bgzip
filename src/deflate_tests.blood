@@ -75,7 +75,7 @@ priv fn inflate_in_pieces(input: [u8], seed: u64) -> Vec<u8> fails { bgzip.infla
                 held.append_copy(input[taken..end].to_vec())
                 taken = end
             }
-            .NeedOutput => {}
+            .NeedOutput | .Between => {}
         }
     }
 }

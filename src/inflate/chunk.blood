@@ -1,0 +1,274 @@
+/// Decoding a piece from the middle of a DEFLATE stream, so that several threads can work on one.
+///
+/// Such a piece has two problems. Nothing says where its first block starts, so `explore` tries
+/// every bit for one that makes sense as a header. And its matches reach back into the 32 KiB
+/// before it, which another thread is still working on. So output is first made of units of two
+/// bytes: either a literal, or a mark for a byte of that history. `resolve` replaces the marks
+/// once the history is known. When there are no more marks within reach of a match, the rest is
+/// decoded to bytes as usual.
+///
+/// None of this decides what the output is. The thread that puts the pieces together only takes
+/// one that starts at the very bit where the output before it ends, and decodes the rest itself.
+namespace bgzip.inflate
+
+pub struct Chunk {
+    /// Its place among the chunks.
+    pub index: u64
+    /// `data[from..to]` is this chunk's share of the input. What's around it belongs to its neighbours.
+    pub data: Vec<u8>
+    pub from: u64
+    pub to: u64
+    pub len: u64
+    /// Where `data` starts in the whole input, and whether it holds the end of it.
+    pub base: u64
+    pub final: bool
+    /// The bits of `data` between which it was decoded, if anything was. A block starts at both.
+    pub found: Option<(u64, u64)>
+    /// The output: marked units, then bytes.
+    priv marked: Pile
+    priv plain: Pile
+    priv plain_crc: u32
+    /// What comes before the output, for `resolve`, which leaves the marked part in `resolved`.
+    pub before: Vec<u8>
+    priv resolved: Pile
+    pub crc: u32
+}
+
+pub fn Chunk.new() -> Chunk {
+    Chunk {
+        index: 0, data: [], from: 0, to: 0, len: 0, base: 0, final: false, found: .None,
+        marked: Pile.new(), plain: Pile.new(), plain_crc: 0, before: [], resolved: Pile.new(), crc: 0,
+    }
+}
+
+/// Bytes that are added a buffer at a time, in memory that's kept for the next chunk.
+priv struct Pile { data: Vec<u8>, len: u64 }
+
+priv fn Pile.new() -> Pile { Pile { data: [], len: 0 } }
+
+priv fn Pile.add(mut p: Pile, more: [u8]) {
+    let end = p.len + more.len()
+    p.reserve(end)
+    let _ = std.slice.copy_bytes(mut p.data[p.len..end], more)
+    p.len = end
+}
+
+priv fn Pile.reserve(mut p: Pile, size: u64) {
+    if p.data.len() < size { p.data.resize_u8(std.num.max<u64>(size, 2 * p.data.len()), 0) }
+}
+
+priv fn Pile.all(p: Pile) -> [u8] { p.data.view_of()[0..p.len] }
+
+/// How large its output is.
+pub fn Chunk.size(c: Chunk) -> u64 { c.marked.len / 2 + c.plain.len }
+
+/// Its output, in two parts, once it's resolved.
+pub fn Chunk.start(c: Chunk) -> [u8] { c.resolved.all() }
+pub fn Chunk.rest(c: Chunk) -> [u8] { c.plain.all() }
+
+/// The mark for the byte `i` of the history is `MARK + i`.
+priv const MARK: u64 = 0x8000
+
+/// Decode as many whole blocks as start in the chunk's share of the input, but stop once there are
+/// `most` bytes of output, before the stream's last block, and at anything that's wrong.
+pub fn Decoder.explore(mut d: Decoder, mut c: Chunk, most: u64) {
+    c.found = .None
+    let data = c.data.view_of()[0..c.len]
+    let bit = c.from * 8
+    while d.find_block(data, bit, c.to * 8) is .Some(start) {
+        c.marked.len = 0
+        c.plain.len = 0
+        c.plain_crc = 0
+        let end = start
+        let at: u64 = 0
+        d.jump_wide(data, mut at, start)
+        while end < c.to * 8 && c.marked.len / 2 + c.plain.len < most {
+            let marked = c.marked.len
+            let plain = c.plain.len
+            let crc = c.plain_crc
+            if !is_last(data, end) && d.one_block(data, mut at, c.final, end, mut c.marked, mut c.plain, mut crc) {
+                c.plain_crc = crc
+                end = d.used(at)
+                if d.wide { d.narrow() }
+                continue
+            }
+            c.marked.len = marked
+            c.plain.len = plain
+            break
+        }
+        if end > start {
+            c.found = .Some((start, end))
+            return
+        }
+        // It only looked like a block.
+        bit = start + 1
+    }
+}
+
+priv fn is_last(data: [u8], bit: u64) -> bool { ((data[bit >> 3] >> (bit & 7).to_u8()) & 1) == 1 }
+
+/// Decode the block at bit `start`. Returns whether that worked.
+priv fn Decoder.one_block(
+    mut d: Decoder, data: [u8], mut at: u64, final: bool, start: u64, mut marked: Pile, mut plain: Pile, mut crc: u32,
+) -> bool {
+    loop {
+        let status = try { d.run(data, mut at, final, start + 1)? } catch { _ => return false }
+        if d.wide {
+            marked.add(d.fresh())
+        } else {
+            crc = std.hash.crc32_from(crc, d.fresh())
+            plain.add(d.fresh())
+        }
+        match status {
+            .Between => { return true }
+            .NeedOutput => {}
+            .NeedInput | .Done => { return false }
+        }
+    }
+}
+
+/// Go to bit `bit` of `data`, where a block starts.
+priv fn Decoder.jump(mut d: Decoder, data: [u8], mut at: u64, bit: u64) {
+    at = bit >> 3
+    d.bits = Bits { buffer: 0, count: 0 }
+    if (bit & 7) != 0 {
+        d.bits = Bits { buffer: (data[at] >> (bit & 7).to_u8()).to_u64(), count: 8 - (bit & 7) }
+        at += 1
+    }
+    d.stage = .Header
+    d.last = false
+    d.stored_left = 0
+}
+
+priv fn Decoder.jump_wide(mut d: Decoder, data: [u8], mut at: u64, bit: u64) {
+    d.jump(data, mut at, bit)
+    for i in 0..WINDOW { std.bytes.store_u16_le_slice(mut d.out[0], 2 * i, (MARK + i).to_u16()) }
+    d.wide = true
+    d.pos = 2 * WINDOW
+    d.from = d.pos
+}
+
+/// Go on at bit `bit` of `data`, where a block starts, after output that ends with `before`.
+pub fn Decoder.go_on(mut d: Decoder, data: [u8], mut at: u64, bit: u64, before: [u8]) {
+    d.jump(data, mut at, bit)
+    let _ = std.slice.copy_bytes(mut d.out[0][0..WINDOW], before)
+    d.wide = false
+    d.pos = WINDOW
+    d.from = d.pos
+}
+
+/// The last 32 KiB of output. There has to be that much.
+pub fn Decoder.history(d: Decoder) -> [u8] { d.out[0][d.pos - WINDOW..d.pos] }
+
+/// Go from marked units to bytes if a match can't reach a mark any more.
+@overflow(wrap)
+priv fn Decoder.narrow(mut d: Decoder) {
+    let start = d.pos - 2 * WINDOW
+    // Marks tend to be everywhere or nowhere, so this usually ends soon if there are any.
+    let at = d.pos
+    while at > start {
+        at -= 8
+        if (std.bytes.load_u64_le(d.out[0], at) & 0x8000_8000_8000_8000) != 0 { return }
+    }
+    let bytes = std.Vec.zeroed_u8(WINDOW)
+    for i in 0..WINDOW { bytes[i] = d.out[0][start + 2 * i] }
+    let _ = std.slice.copy_bytes(mut d.out[0][0..WINDOW], bytes)
+    d.wide = false
+    d.pos = WINDOW
+    d.from = d.pos
+}
+
+/// The first bit in `from..to` where a block with codes of its own starts, going by its header.
+/// Other kinds of block have too little to go by.
+@overflow(wrap)
+priv fn Decoder.find_block(mut d: Decoder, data: [u8], from: u64, to: u64) -> Option<u64> {
+    if data.len() < 24 { return .None }
+    let last = std.num.min<u64>(to, (data.len() - 24) * 8)
+    let bit = from
+    while bit < last {
+        let word = std.bytes.load_u64_le(data, bit >> 3) >> (bit & 7)
+        // One bit for each place: not the last block, kind 2, and neither count of codes above 29.
+        // The last of the 13 bits that takes are there for the first 44 places.
+        let right = ~word & ~(word >> 1) & (word >> 2)
+        right &= ~((word >> 4) & (word >> 5) & (word >> 6) & (word >> 7))
+        right &= ~((word >> 9) & (word >> 10) & (word >> 11) & (word >> 12))
+        right &= (1u64 << 44) - 1
+        while right != 0 {
+            let start = bit + right.trailing_zeros()
+            right &= right - 1
+            if start < last && has_whole_precode(data, start) {
+                let at: u64 = 0
+                d.jump(data, mut at, start)
+                let whole = try { read_header(mut d, data, mut at)?; true } catch { _ => false }
+                if whole { return .Some(start) }
+            }
+        }
+        bit += 44
+    }
+    .None
+}
+
+/// Whether the code lengths at the start of the block at `bit` make a complete code.
+@inline(always)
+@overflow(wrap)
+priv fn has_whole_precode(data: [u8], bit: u64) -> bool {
+    let n = ((std.bytes.load_u32_le(data, (bit + 13) >> 3) >> ((bit + 13) & 7).to_u32()) & 15).to_u64() + 4
+    let from = bit + 17
+    let lens = (std.bytes.load_u64_le(data, from >> 3) >> (from & 7)) & ((1u64 << (3 * n)) - 1)
+    // A code of length `l` takes up `1 << (7 - l)` of 128, and one of length 0 nothing.
+    let sum: u64 = 0
+    for _ in 0..19 {
+        sum += (0x80u64 >> (lens & 7)) & 0x7f
+        lens >>= 3
+    }
+    sum == 128
+}
+
+/// Turn the units in `marked[from..]` into bytes, `before` being what comes before them all.
+@overflow(wrap)
+priv fn replace(marked: [u8], from: u64, before: [u8], mut out: [u8]) {
+    if before.len() != WINDOW { return }
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 8 <= n {
+            let a = std.bytes.load_u64_le(marked, from + 2 * i)
+            let b = std.bytes.load_u64_le(marked, from + 2 * i + 8)
+            if ((a | b) & 0x8000_8000_8000_8000) == 0 {
+                a = (a | (a >> 8)) & 0x0000_ffff_0000_ffff
+                b = (b | (b >> 8)) & 0x0000_ffff_0000_ffff
+                std.bytes.store_u32_le_slice(mut out, i, ((a | (a >> 16)) & 0xffff_ffff).to_u32())
+                std.bytes.store_u32_le_slice(mut out, i + 4, ((b | (b >> 16)) & 0xffff_ffff).to_u32())
+                i += 8
+                continue
+            }
+        }
+        let to = std.num.min<u64>(i + 8, n)
+        while i < to {
+            let unit = std.bytes.load_u16_le(marked, from + 2 * i).to_u64()
+            out[i] = if unit >= MARK { before[unit & (WINDOW - 1)] } else { unit.to_u8() }
+            i += 1
+        }
+    }
+}
+
+/// The last 32 KiB of what comes before the chunk and its output together.
+pub fn Chunk.history(c: Chunk) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(WINDOW)
+    let plain = std.num.min<u64>(c.plain.len, WINDOW)
+    let units = std.num.min<u64>(c.marked.len / 2, WINDOW - plain)
+    let old = WINDOW - plain - units
+    let _ = std.slice.copy_bytes(mut out[0..old], c.before[WINDOW - old..WINDOW])
+    replace(c.marked.data, c.marked.len - 2 * units, c.before, mut out[old..old + units])
+    let _ = std.slice.copy_bytes(mut out[old + units..WINDOW], c.plain.data[c.plain.len - plain..c.plain.len])
+    out
+}
+
+/// Replace the marks, and work out the checksum of the whole output.
+pub fn Chunk.resolve(mut c: Chunk) {
+    let n = c.marked.len / 2
+    c.resolved.reserve(n)
+    c.resolved.len = n
+    replace(c.marked.data, 0, c.before, mut c.resolved.data[0..n])
+    c.crc = bgzip.gzip.joined_crc(std.hash.crc32(c.resolved.all()), c.plain_crc, c.plain.len)
+}

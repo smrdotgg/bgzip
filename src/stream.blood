@@ -77,6 +77,27 @@ pub fn Input.enlarge(mut i: Input, capacity: u64) {
     if i.buf.len() < capacity { i.buf.resize_u8(capacity, 0) }
 }
 
+/// Put `data` back in front of what's unread.
+pub fn Input.put_back(mut i: Input, data: [u8]) {
+    let rest = i.len - i.at
+    if data.len() > i.at {
+        let more = std.Vec.zeroed_u8(std.num.max<u64>(i.buf.len(), data.len() + rest))
+        let _ = std.slice.copy_bytes(mut more[data.len()..data.len() + rest], i.buf[i.at..i.len])
+        i.buf = more
+        i.at = data.len()
+        i.len = data.len() + rest
+    }
+    let _ = std.slice.copy_bytes(mut i.buf[i.at - data.len()..i.at], data)
+    i.at -= data.len()
+}
+
+/// Whether there are `size` unread bytes, after reading as far as that takes no waiting.
+pub fn Input.has(mut i: Input, size: u64) -> bool needs { std.os.Libc } fails { Fault } {
+    i.enlarge(size)
+    while i.ready() < size && !i.ended && i.waiting() { i.more()? }
+    i.ready() >= size
+}
+
 /// Read once, if there's room.
 pub fn Input.more(mut i: Input) needs { std.os.Libc } fails { Fault } { i.need(i.len - i.at + 1)? }
 

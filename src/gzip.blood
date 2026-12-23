@@ -82,3 +82,31 @@ pub fn header(name: Option<Vec<u8>>, mtime: u32, level: u64) -> Vec<u8> {
 }
 
 priv const UNIX: u8 = 3
+
+priv const POLYNOMIAL: u32 = 0xedb8_8320
+
+/// The product of two polynomials modulo the checksum's, all with the highest power in the lowest bit.
+@overflow(wrap)
+priv fn times(a: u32, b_in: u32) -> u32 {
+    let b = b_in
+    let product: u32 = 0
+    for i in 0..32u32 {
+        if ((a >> (31 - i)) & 1) == 1 { product ^= b }
+        b = (b >> 1) ^ (if (b & 1) == 1 { POLYNOMIAL } else { 0 })
+    }
+    product
+}
+
+/// The checksum of two pieces of data in a row, from their own and the size of the second.
+pub fn joined_crc(first: u32, second: u32, size: u64) -> u32 {
+    // What a zero byte does to a checksum, squared again and again.
+    let step: u32 = 0x0080_0000
+    let shift: u32 = 0x8000_0000
+    let left = size
+    while left > 0 {
+        if (left & 1) == 1 { shift = times(step, shift) }
+        step = times(step, step)
+        left >>= 1
+    }
+    times(shift, first) ^ second
+}
