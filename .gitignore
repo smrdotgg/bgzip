@@ -2,6 +2,7 @@
 /build/
 /bench/corpus/
 /bench/rivals/
+/bench/tools/
 /bench/out/
 *.profraw
 *.profdata

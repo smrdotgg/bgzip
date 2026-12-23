@@ -14,7 +14,7 @@ on:
       rounds:
         default: "3"
       commands:
-        description: Also time whole commands against GNU gzip, pigz and zstd
+        description: Also time whole commands against the other programs
         type: boolean
         default: false
 permissions:
@@ -110,6 +110,14 @@ jobs:
         with:
           path: bench/rivals
           key: rivals-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
+      - uses: actions/cache@v4
+        id: tools
+        with:
+          path: bench/tools
+          key: tools-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh') }}
+      - if: steps.tools.outputs.cache-hit != 'true'
+        run: sudo apt-get install -yq --no-install-recommends cmake autoconf automake libtool nasm
+      - run: bench/fetch.sh tools
       - run: bench/fetch.sh rivals
       - run: bench/build.sh
       - run: |

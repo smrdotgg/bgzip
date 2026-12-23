@@ -105,7 +105,7 @@ same level. When uncompressing, all but GNU gzip use extra threads for reading o
     second = """## Libraries
 
 Compression and decompression in memory on one thread, against libdeflate 1.27 (`d`, gzip)
-and libzstd 1.5.7 (`z`), checksums included. Brackets show bgzip relative to C.
+and libzstd 1.6.0 (`z`), checksums included. Brackets show bgzip relative to C.
 """
     return "\n".join([first] + [commands[a]["text"] + "\n" for a in ARCHES] + [second]
                      + [text + "\n" for a in ARCHES for text, _ in libraries[a]])
