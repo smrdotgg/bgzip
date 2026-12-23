@@ -16,6 +16,9 @@ pub struct Options {
     pub mtime: u32 = 0
     /// Whether a Zstandard frame ends with a checksum.
     pub checksum: bool = true
+    /// Whether to cut the input where its bytes say so, rather than every so often. A change to the
+    /// input then only changes the output around it, which rsync and backups can make use of.
+    pub rsyncable: bool = false
 }
 
 /// How a level cuts its input.
@@ -28,6 +31,8 @@ priv struct Plan {
     /// Bytes of the previous job a job can refer to.
     history: u64
     params: bgzip.zstd.Params
+    /// Whether to cut jobs by content, at `job` bytes at most.
+    by_content: bool
 }
 
 priv const GZIP_JOB: u64 = 1 << 20
@@ -37,15 +42,37 @@ priv fn Plan.of(o: Options) -> Plan {
     let params = bgzip.zstd.Params.for_level(o.level)
     if o.size is .Some(n) { params = params.fit(n) }
     match o.format {
-        .Gzip => Plan { format: .Gzip, level: o.level, job: GZIP_JOB, history: bgzip.deflate.WINDOW, params },
+        .Gzip => Plan {
+            format: .Gzip, level: o.level, job: if o.rsyncable { MOST_CUT } else { GZIP_JOB },
+            history: bgzip.deflate.WINDOW, params, by_content: o.rsyncable,
+        },
         .Zstd => {
             let window = 1u64 << params.window_log
             Plan {
                 format: .Zstd, level: o.level, job: std.num.max<u64>(window * 4, ZSTD_MIN_JOB),
-                history: window >> params.overlap_shift(), params,
+                history: window >> params.overlap_shift(), params, by_content: o.rsyncable,
             }
         }
     }
+}
+
+/// The sizes of jobs cut by content: the least, the most, and (as bits) the usual.
+priv const LEAST_CUT: u64 = 1 << 14
+priv const MOST_CUT: u64 = 1 << 18
+priv const USUAL_CUT: u32 = 16
+
+/// Where to end the job that starts at `from`: at the first place after `LEAST_CUT` bytes where a
+/// hash of the 64 bytes before it is right, or at the end.
+@overflow(wrap)
+priv fn cut_by_content(data: [u8], from: u64) -> u64 {
+    if data.len() - from <= LEAST_CUT { return data.len() }
+    let hash: u64 = 0
+    for i in from + LEAST_CUT - 64..data.len() {
+        // Each byte's part is shifted out after 64 more.
+        hash = (hash << 1) + (data[i].to_u64() + 1) * 0x9e37_79b9_7f4a_7c15
+        if (hash >> (64 - USUAL_CUT)) == 0 && i >= from + LEAST_CUT { return i + 1 }
+    }
+    data.len()
 }
 
 /// One piece of input on its way through. Jobs are reused, buffers and all.
@@ -66,7 +93,9 @@ priv fn new_job(plan: Plan) -> Job {
 
 /// The part of compression that has to happen in order: reading, checksums and headers.
 priv struct Feed {
+    /// The end of the last job, and what was read past it.
     history: Vec<u8>
+    past: Vec<u8>
     next: u64
     crc: u32
     hash: std.hash.Xxh64
@@ -77,24 +106,29 @@ priv struct Feed {
 /// Read the next job.
 priv fn Feed.fill(mut f: Feed, plan: Plan, checksum: bool, mut input: Input, mut job: Job) needs { std.os.Libc } fails { Fault } {
     let kept = f.history.len()
+    let read = kept + f.past.len()
     let _ = std.slice.copy_bytes(mut job.data[0..kept], f.history)
-    let got = input.fill(mut job.data[kept..kept + plan.job])?
+    let _ = std.slice.copy_bytes(mut job.data[kept..read], f.past)
+    read += input.fill(mut job.data[read..kept + plan.job])?
+    let end = if plan.by_content { cut_by_content(job.data.view_of()[0..read], kept) } else { read }
     job.index = f.next
     job.start = kept
-    job.end = kept + got
-    job.last = got < plan.job
-    let fresh = job.data.view_of()[kept..kept + got]
+    job.end = end
+    job.last = end == read && read < kept + plan.job
+    let fresh = job.data.view_of()[kept..end]
     if plan.format is .Gzip {
         f.crc = std.hash.crc32_from(f.crc, fresh)
     } else if checksum {
         f.hash.update(fresh)
     }
     f.next += 1
-    f.total += got
+    f.total += end - kept
     f.ended = job.last
     if !job.last {
         f.history.truncate(0)
-        f.history.append_copy(job.data.view_of()[job.end - plan.history..job.end].to_vec())
+        f.history.append_copy(job.data.view_of()[end - std.num.min<u64>(end, plan.history)..end].to_vec())
+        f.past.truncate(0)
+        if end < read { f.past.append_copy(job.data.view_of()[end..read].to_vec()) }
     }
 }
 
@@ -122,9 +156,9 @@ priv fn encode(mut c: Coder, mut job: Job) {
 
 pub fn compress(
     mut input: Input, mut output: Output, options: Options,
-) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
+) needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     let plan = Plan.of(options)
-    let feed = Feed { history: [], next: 0, crc: 0, hash: std.hash.Xxh64.new(0), total: 0, ended: false }
+    let feed = Feed { history: [], past: [], next: 0, crc: 0, hash: std.hash.Xxh64.new(0), total: 0, ended: false }
     let first = new_job(plan)
     feed.fill(plan, options.checksum, mut input, mut first)?
     let size = options.size
@@ -164,7 +198,7 @@ pub fn compress(
     }
 }
 
-priv fn write_header(o: Options, plan: Plan, size: Option<u64>, mut output: Output) needs { std.os.Libc } fails { Fault } {
+priv fn write_header(o: Options, plan: Plan, size: Option<u64>, mut output: Output) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
     match plan.format {
         .Gzip => output.write(bgzip.gzip.header(o.name, o.mtime, o.level))?,
         .Zstd => {
@@ -178,7 +212,7 @@ priv fn write_header(o: Options, plan: Plan, size: Option<u64>, mut output: Outp
 /// Workers compress jobs; this thread reads and writes them in order.
 priv fn in_parallel(
     plan: Plan, o: Options, mut feed: Feed, move first: Job, mut input: Input, mut output: Output,
-) needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
+) needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
     // Enough jobs that no worker waits for the slowest one to be written.
     let most = o.threads * 2 + 1
     let todo: std.sync.Channel<Job> = std.sync.Channel.new<Job>(most)
@@ -203,7 +237,7 @@ priv fn in_parallel(
 priv fn pump(
     plan: Plan, o: Options, most: u64, mut feed: Feed, move first: Job, mut input: Input, mut output: Output,
     todo: std.sync.Channel<Job>, done: std.sync.Channel<Job>,
-) needs { std.os.Libc } fails { Fault } {
+) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
     let spare: Vec<Job> = []
     let waiting: Vec<Option<Job>> = []
     for _ in 0..most { waiting.push(.None) }

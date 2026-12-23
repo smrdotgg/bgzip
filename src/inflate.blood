@@ -120,7 +120,7 @@ pub fn Decoder.reset(mut d: Decoder) {
     d.from = 0
 }
 
-/// What the last run decoded.
+/// What the last run decoded, even if it failed.
 pub fn Decoder.fresh(d: Decoder) -> [u8] { d.out[0][d.from..d.pos] }
 
 /// The entry for a symbol whose code has `bits` bits.
@@ -552,7 +552,7 @@ priv fn decode_fast(
                 }
             }
             if (e & EXCEPTIONAL) != 0 {
-                if (e & END) == 0 { fail .Corrupt }
+                if (e & END) == 0 { pos_io = pos; fail .Corrupt }
                 ended = true
                 break
             }
@@ -571,19 +571,19 @@ priv fn decode_fast(
         }
         let de = dist[buffer & DIST_MASK]
         if (de & DIST_EXCEPTIONAL) != 0 {
-            if (de & SUBTABLE) == 0 { fail .Corrupt }
+            if (de & SUBTABLE) == 0 { pos_io = pos; fail .Corrupt }
             buffer >>= DIST_BITS
             count -= DIST_BITS
             let sub = buffer & ((1u64 << ((de >> 6) & 15).to_u64()) - 1)
             de = dist[(((de >> 16) & 0x7fff).to_u64() + sub) & (DIST_SIZE - 1)]
-            if (de & DIST_EXCEPTIONAL) != 0 { fail .Corrupt }
+            if (de & DIST_EXCEPTIONAL) != 0 { pos_io = pos; fail .Corrupt }
         }
         let far = (buffer & ((1u64 << (de & 63).to_u64()) - 1)) >> ((de >> 6) & 15).to_u64()
         let distance = (de >> 16).to_u64() + far
         buffer >>= (de & 63).to_u64()
         count -= de.to_u64()
         e = lit[buffer & LIT_MASK]
-        if distance > pos { fail .Corrupt }
+        if distance > pos { pos_io = pos; fail .Corrupt }
         bgzip.copy.matched(mut out, pos, distance, length)
         pos += length
     }

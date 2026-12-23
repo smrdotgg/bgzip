@@ -1,203 +1,388 @@
-/// What the command does with each file.
+/// What gzip does with each file. This follows GNU gzip closely, down to the wording, since
+/// other programs read its messages and depend on what it leaves alone.
 namespace bgzip.files
 
-/// How the run went so far; also the exit status, as gzip has it.
+/// How the run went so far.
 @derive(Copy, Eq)
 pub enum Status { Fine, Failed, Warned }
 
-pub fn Status.code(s: Status) -> u8 { match s { .Fine => 0, .Failed => 1, .Warned => 2 } }
+priv fn Status.code(s: Status) -> u8 { match s { .Fine => 0, .Failed => 1, .Warned => 2 } }
 
 priv fn Status.add(mut s: Status, other: Status) { if !(s is .Failed) && !(other is .Fine) { s = other } }
 
-/// A file or stream that couldn't be handled, in words. An empty message is for a reader that
-/// went away, which needs no comment.
-priv struct Problem { message: str, warning: bool = false }
+/// How bad a problem is: what it does to the exit status, and whether `-q` hides it.
+@derive(Copy, Eq)
+priv enum Weight { Note, Warning, Refusal, Error }
+
+/// Why a file wasn't handled, or not fully.
+priv struct Problem {
+    text: std.bytes.Bytes
+    weight: Weight
+    /// Whether the message starts on a line of its own, because work had begun.
+    begun: bool = false
+}
 
 pub const DEFAULT_GZIP_LEVEL: u64 = 6
 pub const DEFAULT_ZSTD_LEVEL: u64 = 3
 /// Compressed files under this size are uncompressed without a second thread.
 priv const SMALL_FILE: u64 = 262_144
 
-priv fn is_packed(m: bgzip.cli.Mode) -> bool { !(m is .Compress) }
+/// What handling files takes.
+pub layer System = { std.sys.Host, std.os.Libc, std.sys.ProcSys, bgzip.disk.Owner, std.tasks.PoolTasks }
 
-pub fn run(a: bgzip.cli.Args) -> Status needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
-    let status: Status = .Fine
-    let list = List { packed: 0, plain: 0, files: 0 }
-    if a.files.len() == 0 {
-        status.add(one(a, [], mut list))
+/// A run over all the files.
+priv struct Run {
+    a: view bgzip.cli.Args
+    watch: Option<view std.sys.SignalWatcher>
+    status: Status = .Fine
+    /// Set when the process was asked to end.
+    stopped: Option<std.sys.Signal> = .None
+    list: List = List { packed: 0, plain: 0, files: 0 }
+}
+
+/// Handle every file and return the exit status.
+pub fn run(a: bgzip.cli.Args) -> u8 needs { System } {
+    for w in a.warnings { complain(a.program, w) }
+    if in_place(a) && a.files.len() > 0 {
+        let watcher = bgzip.disk.watch()
+        if move watcher is .Some(w) {
+            let r = Run { a, watch: .Some(w) }
+            r.all()
+            let _ = try std.sys.Signals.close(move w)
+            if r.stopped is .Some(s) { bgzip.disk.die_of(s) }
+            return r.status.code()
+        }
     }
-    for path in a.files { status.add(one(a, path, mut list)) }
-    if a.mode is .List && list.files > 1 { list.row(list.packed, list.plain, "(totals)") }
-    status
+    let r = Run { a, watch: .None }
+    r.all()
+    r.status.code()
+}
+
+/// Whether files are replaced, rather than read only.
+priv fn in_place(a: bgzip.cli.Args) -> bool { !a.to_stdout && (a.mode is .Compress || a.mode is .Decompress) }
+
+priv fn Run.all(mut r: Run) needs { System } {
+    if r.a.files.len() == 0 { r.one([]) }
+    for path in r.a.files {
+        r.one(path)
+        if r.stopped is .Some(_) { return }
+    }
+    if r.a.mode is .List && r.a.files.len() > 1 { r.list.totals(r.a) }
 }
 
 /// Handle one argument, or the files below it. Reports its own problems.
-priv fn one(a: bgzip.cli.Args, path: [u8], mut list: List) -> Status needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
-    let name = if path.len() == 0 { "stdin" } else { shown(path) }
-    if path.len() > 0 && a.recursive && is_dir(path) { return below(a, path, mut list) }
+priv fn Run.one(mut r: Run, path: [u8]) needs { System } {
     let problem: Option<Problem> = try {
-        if path.len() == 0 { standard_input(a, mut list)? } else { named_file(a, path, mut list)? }
+        if path.len() == 0 { r.standard_input()? } else { r.named_file(path)? }
         .None
     } catch { p => .Some(p) }
-    let .Some(p) = problem else { return .Fine }
-    if p.message != "" && !(p.warning && a.quiet) { complain("$name: ${p.message}") }
-    if p.warning { .Warned } else { .Failed }
+    if problem is .Some(p) { r.report(p) }
 }
 
-pub fn complain(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bgzip: $message") }
-
-priv fn shown(path: [u8]) -> str { std.path.OsPath.from_bytes(path).display_safe() }
-
-priv fn is_dir(path: [u8]) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.stat_os(std.path.OsPath.from_bytes(path))?.kind is .Dir } catch { _ => false }
+priv fn Run.report(mut r: Run, p: Problem) needs { std.sys.Host } {
+    r.status.add(match p.weight { .Note => .Fine, .Warning => .Warned, .Refusal => .Warned, .Error => .Failed })
+    if p.text.len() == 0 || (r.a.quiet && (p.weight is .Note || p.weight is .Warning)) { return }
+    let line = std.bytes.Bytes.new()
+    if p.begun { line.push_str("\n") }
+    line.push_str("${r.a.program}: ")
+    line.push_bytes(p.text.view_of())
+    line.push_str("\n")
+    say(line)
 }
 
-priv fn below(a: bgzip.cli.Args, dir: [u8], mut list: List) -> Status needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
-    let at = std.path.OsPath.from_bytes(dir)
-    let names = try { std.sys.Fs.list(at.to_str()?)? } catch {
-        std.Malformed { .. } => { complain("${shown(dir)}: the name isn't valid UTF-8"); return .Failed }
-        std.sys.IoError { kind, .. } => { complain("${shown(dir)}: ${kind.message()}"); return .Failed }
-    }
-    let status: Status = .Fine
-    for entry in names {
-        let path = at.join_str(entry.name)
-        match entry.kind {
-            // Files that have nothing to do in this mode are passed over quietly here.
-            .File => { if wanted(a, path.view_of()) { status.add(one(a, path.view_of(), mut list)) } }
-            .Dir => { status.add(below(a, path.view_of(), mut list)) }
-            _ => {}
-        }
-    }
-    status
+pub fn complain(program: str, message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$program: $message") }
+
+priv fn say(text: std.bytes.Bytes) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(text.view_of()) }
+
+/// `name` followed by `what`.
+priv fn about(name: [u8], what: str) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(name)
+    text.push_str(what)
+    text
 }
 
-/// Whether a file found in a directory is one this mode works on, going by its suffix.
-priv fn wanted(a: bgzip.cli.Args, path: [u8]) -> bool { (plain_name(a, path) is .Some(_)) == is_packed(a.mode) }
+priv fn failed(name: [u8], e: std.os.Errno) -> Problem { Problem { text: about(name, ": ${e.message()}"), weight: .Error } }
 
-priv fn suffix_of(a: bgzip.cli.Args) -> Vec<u8> {
+/// Suffixes of compressed files, and what replaces them. Letter case doesn't matter.
+priv const SUFFIXES: [(str, str); 10] = [
+    (".gz", ""), (".z", ""), (".taz", ".tar"), (".tgz", ".tar"), ("-gz", ""), ("-z", ""), ("_z", ""),
+    (".zst", ""), (".tzst", ".tar"), (".tzs", ".tar"),
+]
+/// How many of them are gzip's.
+priv const GZIP_SUFFIXES: u64 = 7
+
+priv fn ours(a: bgzip.cli.Args) -> Vec<u8> {
     if a.suffix is .Some(s) { return s.clone() }
-    std.path.OsPath.from_str(if a.format is .Zstd { ".zst" } else { ".gz" }).view_of().to_vec()
+    std.bytes.of_str(if a.format is .Zstd { ".zst" } else { ".gz" })
 }
 
-/// The name a compressed file gets when it's uncompressed, if its suffix is known.
-priv fn plain_name(a: bgzip.cli.Args, path: [u8]) -> Option<Vec<u8>> {
-    if a.suffix is .Some(s) && longer(path, s) { return .Some(path[0..path.len() - s.len()].to_vec()) }
-    let known = [(".gz", ""), (".zst", ""), (".tgz", ".tar"), (".tzst", ".tar"), ("-gz", ""), (".z", ""), ("-z", "")]
-    for (suffix, instead) in known {
-        let s = std.path.OsPath.from_str(suffix)
-        if longer(path, s.view_of()) {
-            let out = path[0..path.len() - s.len()].to_vec()
-            for c in std.bytes.of_str(instead) { out.push(c) }
-            return .Some(out)
-        }
+/// The length of the suffix `path` has, and what replaces it.
+priv fn known_suffix(a: bgzip.cli.Args, path: [u8]) -> Option<(u64, str)> {
+    if ends_with(path, ours(a)) { return .Some((ours(a).len(), "")) }
+    for i in 0..(if a.strict { GZIP_SUFFIXES } else { SUFFIXES.len() }) {
+        let (suffix, instead) = SUFFIXES[i]
+        let s = std.bytes.of_str(suffix)
+        if ends_with(path, s) { return .Some((s.len(), instead.clone())) }
     }
     .None
 }
 
-/// Whether `path` ends with `suffix` and names something without it.
-priv fn longer(path: [u8], suffix: [u8]) -> bool {
+/// Whether `path` ends with `suffix`, in any letter case, and names something without it.
+priv fn ends_with(path: [u8], suffix: [u8]) -> bool {
     if path.len() <= suffix.len() { return false }
     let at = path.len() - suffix.len()
-    std.bytes.eq(path[at..path.len()], suffix) && path[at - 1] != '/'
+    for i in 0..suffix.len() {
+        if lower(path[at + i]) != lower(suffix[i]) { return false }
+    }
+    path[at - 1] != '/'
 }
 
-priv fn standard_input(a: bgzip.cli.Args, mut list: List) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Problem } {
-    let packed = is_packed(a.mode)
-    if !a.force && std.sys.Stdio.is_tty(if packed { 0 } else { 1 }) {
-        fail Problem { message: "compressed data can't be ${if packed { "read from" } else { "written to" }} a terminal; use -f to do it anyway" }
-    }
-    let from = Origin { size: .None, name: .None, mtime: 0 }
-    let to: Option<i32> = if a.mode is .Compress || a.mode is .Decompress { .Some(1) } else { .None }
-    let (packed_size, plain_size) = transfer(a, 0, to, from)?
-    if a.mode is .List { list.add(packed_size, plain_size, "stdin") }
-    if a.verbose && !(a.mode is .List) { report("stdin", packed_size, plain_size, "") }
-}
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 /// What's known about the input.
-priv struct Origin { size: Option<u64>, name: Option<Vec<u8>>, mtime: u32 }
+priv struct Origin { name: Vec<u8>, size: Option<u64>, stored_name: Option<Vec<u8>>, mtime: u32 }
 
-priv fn named_file(a: bgzip.cli.Args, path: [u8], mut list: List) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Problem } {
-    let at = std.path.OsPath.from_bytes(path)
-    let in_place = !a.to_stdout && (a.mode is .Compress || a.mode is .Decompress)
-    let info = try {
-        if in_place && !a.force { std.sys.Fs.stat_os(at)? } else { std.sys.Fs.stat_follow_os(at)? }
-    } catch { e => fail Problem { message: e.kind.message() } }
-    match info.kind {
-        .Dir => { fail Problem { message: "is a directory, ignored", warning: true } }
-        .File => {}
-        _ => { if in_place { fail Problem { message: "is not a regular file, ignored", warning: true } } }
-    }
-    let target: Option<Vec<u8>> = .None
-    if a.mode is .Compress {
-        let suffix = suffix_of(a)
-        if in_place && !a.force && longer(path, suffix) {
-            fail Problem { message: "already has the suffix ${shown(suffix)}, unchanged", warning: true }
-        }
-        let out = path.to_vec()
-        for c in suffix { out.push(c) }
-        if in_place { target = .Some(out) }
-    } else if a.mode is .Decompress && in_place {
-        target = plain_name(a, path)
-        if target is .None { fail Problem { message: "unknown suffix, ignored", warning: true } }
-    }
-    if a.mode is .Compress && a.to_stdout && !a.force && std.sys.Stdio.is_tty(1) {
-        fail Problem { message: "compressed data can't be written to a terminal; use -f to do it anyway" }
-    }
+priv fn seconds(st: std.sys.CStat) -> u32 {
+    let t = std.sys.stat_mtime(st).sec
+    if t < 0 || t > 0xffff_ffff { 0 } else { t.to_u32() }
+}
 
-    let file = try { std.sys.Fs.open_os(at, .Read)? } catch { e => fail Problem { message: e.kind.message() } }
-    defer std.sys.close_quiet(move file)
-    let fd = std.os.Fd.borrow(file).raw_fd()
-    let seconds = info.modified.ns / 1_000_000_000
+priv fn Run.standard_input(mut r: Run) needs { System } fails { Problem } {
+    let packing = r.a.mode is .Compress
+    if !r.a.force && std.sys.Stdio.is_tty(if packing { 1 } else { 0 }) { r.no_terminal(packing)? }
+    let st = std.sys.zero_stat()
+    let got = try { std.os.Libc.fstat(0, mut st)? } catch { _ => -1 }
+    let dated = got == 0 && bgzip.disk.kind(st) == bgzip.disk.FILE
     let from = Origin {
-        size: if info.kind is .File { .Some(info.len) } else { .None },
-        name: if a.name == .Some(false) { .None } else { .Some(base_name(path)) },
-        mtime: if a.name == .Some(false) || seconds < 0 || seconds > 0xffff_ffff { 0 } else { seconds.to_u32() },
+        name: std.bytes.of_str("stdin"), size: .None, stored_name: .None,
+        mtime: if dated && r.a.time != .Some(false) { seconds(st) } else { 0 },
     }
+    let input = r.open_input(0, from)?
+    let to: Option<i32> = if r.a.mode is .Test || r.a.mode is .List { .None } else { .Some(1) }
+    let sizes = r.transfer(mut input, from, to, std.bytes.of_str("stdout"))?
+    if r.a.mode is .List { r.list.add(r.a, sizes, if dated { seconds(st) } else { 0 }, std.bytes.of_str("stdout")) }
+    else if r.a.verbose && r.a.mode is .Test { say(about([], " OK\n")) }
+    else if r.a.verbose && packing { say(about([], "${sizes.percent()}\n")) }
+}
 
-    let .Some(first_target) = target else {
-        let to: Option<i32> = if a.to_stdout && !(a.mode is .Test || a.mode is .List) { .Some(1) } else { .None }
-        let (packed, plain) = transfer(a, fd, to, from)?
-        if a.mode is .List { list.add(packed, plain, plain_shown(a, path)) }
-        else if a.verbose { report(shown(path), packed, plain, if a.mode is .Test { "OK" } else { "" }) }
-        return
-    }
-    let out_path = first_target
-    let mtime = info.modified
-    if a.mode is .Decompress && a.name == .Some(true) {
-        let (stored, stored_time) = stored_name(fd)
-        if stored is .Some(n) { out_path = beside(path, n) }
-        if stored_time != 0 { mtime = std.time.Timestamp { ns: stored_time.to_i64() * 1_000_000_000 } }
-    }
-    let to = std.path.OsPath.from_bytes(out_path)
-    if !a.force && (try { std.sys.Fs.exists_os(to)? } catch { _ => false }) {
-        fail Problem { message: "${shown(out_path)} already exists; use -f to replace it", warning: true }
-    }
+/// Refuse to put compressed data on a terminal, or to wait for it there. Ends the run.
+priv fn Run.no_terminal(r: Run, packing: bool) needs { std.sys.Host } fails { Problem } {
+    let what = if packing { "written to a terminal. Use -f to force compression" } else { "read from a terminal. Use -f to force decompression" }
+    std.sys.Stdio.eprintln("${r.a.program}: compressed data not $what.\nFor help, type: ${r.a.program} -h")
+    std.sys.Process.exit(1)
+}
 
-    // Written under a temporary name first, so that a failure leaves nothing half done.
-    let made = try { std.sys.AtomicFile.create_os(to, 0o600)? } catch {
-        e => fail Problem { message: "${shown(out_path)}: ${e.kind.message()}" }
-    }
-    let out_fd = made.borrow_fd().raw_fd()
-    let result: Result<(u64, u64), Problem> = try { .Ok(transfer(a, fd, .Some(out_fd), from)?) } catch { p => .Err(p) }
-    match result {
-        .Err(p) => { made.abort(); fail p }
-        .Ok((packed, plain)) => {
-            let permissions = (info.mode & 0o777).to_u32()
-            let _ = try std.os.fchmod(out_fd, permissions)
-            try { std.sys.AtomicFile.commit(move made)? } catch {
-                e => fail Problem { message: "${shown(out_path)}: ${e.kind.message()}" }
-            }
-            if to.to_str_lossy() == to.display_safe() {
-                let _ = try std.sys.Fs.set_times(to.to_str_lossy(), .Omit, .At { value: mtime })
-            }
-            if !a.keep {
-                try { std.sys.Fs.remove_os(at)? } catch { e => fail Problem { message: "can't remove it: ${e.kind.message()}" } }
-            }
-            if a.verbose {
-                report(shown(path), packed, plain, "${if a.keep { "created" } else { "replaced with" }} ${shown(out_path)}")
-            }
+/// An open input file. The name may be the one asked for with a suffix added.
+priv struct Source { fd: i32, st: std.sys.CStat, path: Vec<u8> }
+
+/// Find and open the file meant by `path`.
+priv fn Run.source(r: Run, path: [u8]) -> Source needs { std.os.Libc } fails { Problem } {
+    let follow = r.a.force || !in_place(r.a)
+    let tries: Vec<Vec<u8>> = [path.to_vec()]
+    // `gunzip a` means a.gz when there's no a.
+    if !(r.a.mode is .Compress) && known_suffix(r.a, path) is .None {
+        for s in [ours(r.a), std.bytes.of_str(".gz"), std.bytes.of_str(".z"), std.bytes.of_str("-z"), std.bytes.of_str(".Z")] {
+            let longer = path.to_vec()
+            longer.append_copy(s)
+            tries.push(longer)
+        }
+        if !r.a.strict {
+            let longer = path.to_vec()
+            longer.append_copy(std.bytes.of_str(".zst"))
+            tries.push(longer)
         }
     }
+    for t in tries {
+        // Pipes are only looked at, as opening one may wait forever.
+        let st = try { if follow { std.os.stat_bytes(t)? } else { std.os.lstat_bytes(t)? } } catch {
+            e => { if e.code == std.os.ENOENT { continue } else { fail failed(t, e) } }
+        }
+        let special = bgzip.disk.kind(st) != bgzip.disk.FILE && bgzip.disk.kind(st) != bgzip.disk.LINK
+        if special && (in_place(r.a) || bgzip.disk.kind(st) == bgzip.disk.DIR) { return Source { fd: -1, st, path: t.clone() } }
+        let fd = try { bgzip.disk.open(t, follow)? } catch { e => fail failed(t, e) }
+        let raw = std.os.into_raw(move fd)
+        let _ = try std.os.Libc.fstat(raw, mut st)
+        return Source { fd: raw, st, path: t.clone() }
+    }
+    fail failed(tries[std.num.min<u64>(1, tries.len() - 1)], std.os.Errno { code: std.os.ENOENT })
+}
+
+priv fn Run.named_file(mut r: Run, path: [u8]) needs { System } fails { Problem } {
+    let source = r.source(path)?
+    if bgzip.disk.kind(source.st) == bgzip.disk.DIR {
+        if r.a.recursive { return r.below(source.path)? }
+        fail Problem { text: about(source.path, " is a directory -- ignored"), weight: .Warning }
+    }
+    if in_place(r.a) && !r.a.force || source.fd < 0 { r.replaceable(source)? }
+    let file = std.os.from_raw(source.fd)
+    defer std.os.close_quiet(move file)
+    let from = r.origin(source)
+    if in_place(r.a) { return r.replace(source, from)? }
+
+    let reading = r.a.mode is .Test || r.a.mode is .List
+    if reading && r.a.recursive && known_suffix(r.a, source.path) is .None { return r.unknown_suffix(source.path)? }
+    let input = r.open_input(source.fd, from)?
+    if r.a.verbose && !(r.a.mode is .List) { say(about(source.path, ":\t")) }
+    let sizes = r.transfer(mut input, from, if reading { .None } else { .Some(1) }, std.bytes.of_str("stdout"))?
+    if r.a.mode is .List {
+        let name = plain_name(r.a, source.path) ?? source.path
+        let mtime = seconds(source.st)
+        if r.a.name == .Some(true) {
+            if input.stored_name() is .Some(n) { name = beside(source.path, n) }
+        }
+        if r.a.time == .Some(true) && input.mtime != 0 { mtime = input.mtime }
+        r.list.add(r.a, sizes, mtime, name)
+    } else if r.a.verbose {
+        say(about([], if r.a.mode is .Test { " OK\n" } else { "${sizes.percent()} -- replaced with stdout\n" }))
+    }
+}
+
+/// Not a compressed file, as its name has it. That's to be expected when going through directories,
+/// and with `-q` it doesn't even count.
+priv fn Run.unknown_suffix(r: Run, path: [u8]) fails { Problem } {
+    if !r.a.verbose && (r.a.recursive || r.a.quiet) { return }
+    fail Problem { text: about(path, ": unknown suffix -- ignored"), weight: .Warning }
+}
+
+/// Refuse files that replacing would do harm to.
+priv fn Run.replaceable(_r: Run, s: Source) fails { Problem } {
+    let what = ""
+    if bgzip.disk.kind(s.st) != bgzip.disk.FILE {
+        what = " is not a directory or a regular file - ignored"
+    } else {
+        let mode = std.sys.stat_mode(s.st).to_u32()
+        let others = std.sys.stat_nlink(s.st) - 1
+        if (mode & 0o4000) != 0 { what = " is set-user-ID on execution - ignored" }
+        else if (mode & 0o2000) != 0 { what = " is set-group-ID on execution - ignored" }
+        else if (mode & 0o1000) != 0 { what = " has the sticky bit set - file ignored" }
+        else if others > 0 { what = " has $others other link${if others > 1 { "s" } else { "" }} -- file ignored" }
+    }
+    if what != "" { fail Problem { text: about(s.path, what), weight: .Warning } }
+}
+
+priv fn Run.origin(r: Run, s: Source) -> Origin {
+    Origin {
+        name: s.path.clone(),
+        size: if bgzip.disk.kind(s.st) == bgzip.disk.FILE { .Some(std.sys.stat_size(s.st).to_u64()) } else { .None },
+        stored_name: if r.a.name != .Some(false) { .Some(base_name(s.path)) } else { .None },
+        mtime: if r.a.time != .Some(false) { seconds(s.st) } else { 0 },
+    }
+}
+
+/// Handle what's in the directory `dir`.
+priv fn Run.below(mut r: Run, dir: [u8]) needs { System } fails { Problem } {
+    let names = try { bgzip.disk.names(dir)? } catch { e => fail failed(dir, e) }
+    for name in names {
+        let path = dir.to_vec()
+        if path[path.len() - 1] != '/' { path.push('/') }
+        path.append_copy(name.clone())
+        r.one(path)
+        if r.stopped is .Some(_) { return }
+    }
+}
+
+/// Write the other form of a file next to it, then remove it.
+priv fn Run.replace(mut r: Run, s: Source, from: Origin) needs { System } fails { Problem } {
+    let target = s.path.clone()
+    if r.a.mode is .Compress {
+        if !r.a.force && known_suffix(r.a, s.path) is .Some((suffix, _)) {
+            let text = about(s.path, " already has ${bgzip.cli.text(s.path[s.path.len() - suffix..s.path.len()])} suffix -- unchanged")
+            fail Problem { text: if r.a.recursive && !r.a.verbose { std.bytes.Bytes.new() } else { move text }, weight: .Note }
+        }
+        target.append_copy(ours(r.a))
+    } else {
+        let .Some(plain) = plain_name(r.a, s.path) else { return r.unknown_suffix(s.path)? }
+        target = plain
+    }
+    let input = r.open_input(s.fd, from)?
+    let modified = std.sys.stat_mtime(s.st)
+    if r.a.mode is .Decompress {
+        if r.a.name == .Some(true) && input.stored_name() is .Some(n) { target = beside(s.path, n) }
+        if r.a.time == .Some(true) && input.mtime != 0 { modified = std.os.Timespec { sec: input.mtime.to_i64(), nsec: 0 } }
+    }
+    let out = r.create(s, mut target)?
+    let out_fd = out.borrow().raw_fd()
+    if r.a.verbose { say(about(s.path, ":\t")) }
+    let problem: Option<Problem> = .None
+    let sizes = Sizes { packed: 0, plain: 0 }
+    try { sizes = r.transfer(mut input, from, .Some(out_fd), target)? } catch { p => { problem = .Some(p) } }
+    let kept = problem is .None
+    if kept {
+        bgzip.disk.copy_metadata(out_fd, s.st, modified)
+        if r.a.sync { try { std.os.sync(out)? } catch { e => { problem = .Some(failed(target, e)); kept = false } } }
+    }
+    try { std.os.close(move out)? } catch { e => { problem = .Some(failed(target, e)); kept = false } }
+    if !kept {
+        std.os.unlink_bytes_quiet(target)
+        if problem is .Some(p) { fail p }
+    }
+    if !r.a.keep { try { std.os.unlink_bytes(s.path)? } catch { e => fail failed(s.path, e) } }
+    if r.a.verbose {
+        let line = about([], "${sizes.percent()} -- ${if r.a.keep { "created" } else { "replaced with" }} ")
+        line.push_bytes(target)
+        line.push_str("\n")
+        say(line)
+    }
+}
+
+/// Create the output file, after asking about one that's in the way.
+priv fn Run.create(mut r: Run, s: Source, mut target: Vec<u8>) -> std.os.Fd needs { std.sys.Host, std.os.Libc } fails { Problem } {
+    loop {
+        let e = try { return bgzip.disk.create(target)? } catch { e => e }
+        if e.code == std.os.ENAMETOOLONG && r.a.mode is .Compress && shorten(mut target, ours(r.a).len()) {
+            let text = about(s.path, " compressed to ")
+            text.push_bytes(target)
+            r.report(Problem { text, weight: .Note })
+            continue
+        }
+        if e.code != std.os.EEXIST { fail failed(target, e) }
+        if !r.a.force && !r.agrees(target) { fail Problem { text: std.bytes.Bytes.new(), weight: .Refusal } }
+        try { std.os.unlink_bytes(target)? } catch { e => fail failed(target, e) }
+    }
+}
+
+/// Whether the person at the terminal, if there is one, wants `target` replaced.
+priv fn Run.agrees(r: Run, target: [u8]) -> bool needs { std.sys.Host } {
+    let text = std.bytes.Bytes.new()
+    text.push_str("${r.a.program}: ")
+    text.push_bytes(target)
+    text.push_str(" already exists;")
+    let ask = std.sys.Stdio.is_tty(0)
+    text.push_str(if ask { " do you wish to overwrite (y or n)? " } else { "\tnot overwritten\n" })
+    say(text)
+    if !ask { return false }
+    let yes = answered_yes()
+    if !yes { std.sys.Stdio.eprintln("\tnot overwritten") }
+    yes
+}
+
+/// Read a line from standard input.
+pub fn answered_yes() -> bool needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let got = try { std.sys.Stdio.read_in_max(mut line, 1)? } catch { _ => 0 }
+        if got == 0 || line.view_of()[line.len() - 1] == '\n' { break }
+    }
+    line.len() > 0 && (line.view_of()[0] == 'y' || line.view_of()[0] == 'Y')
+}
+
+/// Cut the file name in `path` to the 255 bytes most file systems allow, before the suffix.
+priv fn shorten(mut path: Vec<u8>, suffix: u64) -> bool {
+    let len = base_name(path).len()
+    if len <= 255 || suffix >= 255 { return false }
+    let tail = path[path.len() - suffix..path.len()].to_vec()
+    path.truncate(path.len() - suffix - (len - 255))
+    path.append_copy(tail)
+    true
+}
+
+/// The name a compressed file gets when it's uncompressed, if its suffix is known.
+priv fn plain_name(a: bgzip.cli.Args, path: [u8]) -> Option<Vec<u8>> {
+    let .Some((suffix, instead)) = known_suffix(a, path) else { return .None }
+    let out = path[0..path.len() - suffix].to_vec()
+    out.append_copy(std.bytes.of_str(instead))
+    .Some(out)
 }
 
 priv fn base_name(path: [u8]) -> Vec<u8> {
@@ -209,133 +394,204 @@ priv fn base_name(path: [u8]) -> Vec<u8> {
 /// `name`, in the directory of `path`. Any directories in `name` are dropped: a stored name
 /// mustn't choose where a file goes.
 priv fn beside(path: [u8], name: [u8]) -> Vec<u8> {
-    let base = base_name(name)
     let out = path[0..path.len() - base_name(path).len()].to_vec()
-    for c in base { out.push(c) }
+    out.append_copy(base_name(name))
     out
 }
 
-/// The name and time in the gzip header at the start of `fd`, which stays where it is.
-priv fn stored_name(fd: i32) -> (Option<Vec<u8>>, u32) needs { std.os.Libc } {
-    let head = std.Vec.zeroed_u8(65_536)
-    let n = try { std.os.Libc.pread(fd, mut head, 0)?.to_u64() } catch { _ => 0 }
-    let header = try { bgzip.gzip.parse_header(head.view_of()[0..n])? } catch { _ => .None }
-    let .Some(h) = header else { return (.None, 0) }
-    let name = h.name
-    if name is .Some(n) {
-        let base = base_name(n)
-        let dots = std.bytes.eq(base, std.bytes.of_str(".")) || std.bytes.eq(base, std.bytes.of_str(".."))
-        if base.len() == 0 || dots { return (.None, h.mtime) }
-    }
-    (name, h.mtime)
+/// The input after a first look at it.
+priv struct Opened {
+    input: bgzip.stream.Input
+    /// What the first gzip header says.
+    name: Option<Vec<u8>> = .None
+    mtime: u32 = 0
+    /// Whether to pass on data that isn't compressed, and whether that's so from the start.
+    passes_any: bool = false
+    plain: bool = false
 }
 
-priv fn plain_shown(a: bgzip.cli.Args, path: [u8]) -> str { if plain_name(a, path) is .Some(n) { shown(n) } else { shown(path) } }
+/// The name to restore, unless it isn't fit for a file.
+priv fn Opened.stored_name(o: Opened) -> Option<Vec<u8>> {
+    let .Some(name) = o.name else { return .None }
+    let base = base_name(name)
+    let dots = std.bytes.eq(base, std.bytes.of_str(".")) || std.bytes.eq(base, std.bytes.of_str(".."))
+    if base.len() == 0 || dots { .None } else { .Some(base) }
+}
 
-/// Compress or uncompress `from_fd`. Returns the sizes of the compressed and the plain data.
-priv fn transfer(
-    a: bgzip.cli.Args, from_fd: i32, to: Option<i32>, from: Origin,
-) -> (u64, u64) needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Problem } {
-    let output = bgzip.stream.Output.new(to)
-    if a.mode is .Compress {
-        let input = bgzip.stream.Input.new(from_fd, 0)
-        let level = a.level ?? (if a.format is .Zstd { DEFAULT_ZSTD_LEVEL } else { DEFAULT_GZIP_LEVEL })
+priv fn Run.reading(r: Run, threaded: bool) -> bgzip.stream.Reading {
+    bgzip.stream.Reading { zstd: !r.a.strict, window_log: r.a.window_log, threaded }
+}
+
+/// Whether data that isn't compressed is passed on, as `zcat -f` does.
+priv fn Run.shows_any(r: Run, from_fd: i32) -> bool { r.a.force && (r.a.to_stdout || from_fd == 0) && r.a.mode is .Decompress }
+
+/// Get ready to read `fd`. Data to uncompress has to look right before anything is written.
+priv fn Run.open_input(mut r: Run, fd: i32, from: Origin) -> Opened needs { std.sys.Host, std.os.Libc } fails { Problem } {
+    if r.a.mode is .Compress { return Opened { input: bgzip.stream.Input.new(fd, 0) } }
+    let input = bgzip.stream.Input.for_decompress(fd)
+    let s = try { bgzip.stream.start(mut input, r.reading(false))? } catch {
+        e => {
+            if r.shows_any(fd) && (e is .Unknown || (e is .Truncated && input.total == 0)) { return Opened { input, passes_any: true, plain: true } }
+            fail r.fault(e, from.name, [])
+        }
+    }
+    if s.extra > 0 && r.a.verbose {
+        r.report(Problem { text: about(from.name, ": extra field of ${s.extra} bytes ignored"), weight: .Note })
+    }
+    Opened { input, name: s.name, mtime: s.mtime, passes_any: r.shows_any(fd) }
+}
+
+/// The sizes of the compressed and the plain data.
+@derive(Copy)
+priv struct Sizes {
+    packed: u64
+    plain: u64
+    crc: Option<u32> = .None
+    /// Bytes of gzip's headers and trailers, which it leaves out of the ratio.
+    overhead: u64 = 0
+}
+
+priv fn Sizes.percent(s: Sizes) -> str { percent(s.packed - s.overhead, s.plain) }
+
+/// Compress or uncompress `from`. `to_name` is what a fault in writing is about.
+priv fn Run.transfer(
+    mut r: Run, mut opened: Opened, from: Origin, to: Option<i32>, to_name: [u8],
+) -> Sizes needs { System } fails { Problem } {
+    let output = bgzip.stream.Output.new(to, r.watch)
+    let threads = r.a.threads ?? std.tasks.Tasks.width()
+    if r.a.mode is .Compress {
+        let zstd = r.a.format is .Zstd
         let options = bgzip.stream.Options {
-            format: a.format, level, threads: a.threads ?? std.tasks.Tasks.width(), size: from.size,
-            name: from.name.clone(), mtime: from.mtime,
+            format: r.a.format, level: r.a.level ?? (if zstd { DEFAULT_ZSTD_LEVEL } else { DEFAULT_GZIP_LEVEL }), threads,
+            // Only a Zstandard frame says how large its content is, and mustn't be wrong about it.
+            size: if zstd { from.size } else { .None }, name: from.stored_name.clone(), mtime: from.mtime,
+            rsyncable: r.a.rsyncable,
         }
-        try { bgzip.stream.compress(mut input, mut output, options)? } catch {
-            e => fail Problem { message: fault_text(e) }
+        try { bgzip.stream.compress(mut opened.input, mut output, options)? } catch { e => fail r.fault(e, from.name, to_name) }
+        if !zstd && from.size is .Some(n) && n != opened.input.total {
+            r.report(Problem { text: about(from.name, ": file size changed while zipping"), weight: .Note })
         }
-        return (output.total, input.total)
+        let name = if from.stored_name is .Some(n) { n.len() + 1 } else { 0 }
+        return Sizes { packed: output.total, plain: opened.input.total, overhead: if zstd { 0 } else { name + 18 } }
     }
-    let input = bgzip.stream.Input.for_decompress(from_fd)
+    if opened.plain {
+        try { bgzip.stream.copy(mut opened.input, mut output)? } catch { e => fail r.fault(e, from.name, to_name) }
+        return Sizes { packed: output.total, plain: output.total }
+    }
     // Starting a thread isn't worth it for a small file.
-    let threaded = (a.threads ?? std.tasks.Tasks.width()) > 1 && (from.size ?? std.u64.MAX) >= SMALL_FILE
-    let end = try { bgzip.stream.decompress(mut input, mut output, a.window_log, threaded)? } catch {
-        e => fail Problem { message: fault_text(e) }
+    let threaded = threads > 1 && (from.size ?? std.u64.MAX) >= SMALL_FILE
+    let end = try { bgzip.stream.decompress(mut opened.input, mut output, r.reading(threaded))? } catch {
+        e => fail r.fault(e, from.name, to_name)
     }
-    if end is .TrailingGarbage {
-        fail Problem { message: "uncompressed, but something else follows the data and was ignored", warning: true }
+    if end.garbage && opened.passes_any {
+        try { bgzip.stream.copy(mut opened.input, mut output)? } catch { e => fail r.fault(e, from.name, to_name) }
+    } else if end.garbage {
+        r.report(Problem { text: about(from.name, ": decompression OK, trailing garbage ignored"), weight: .Warning, begun: true })
     }
-    (input.total, output.total)
+    if end.garbage && r.a.mode is .List { fail Problem { text: std.bytes.Bytes.new(), weight: .Warning } }
+    Sizes {
+        packed: opened.input.total, plain: output.total, crc: if end.format is .Gzip { .Some(end.crc) } else { .None },
+        overhead: end.overhead,
+    }
 }
 
-priv fn fault_text(f: bgzip.stream.Fault) -> str {
-    match f {
-        .Unknown => "not in gzip or Zstandard format",
-        .Truncated => "the file ends too soon",
-        .BadChecksum => "the data is damaged: its checksum doesn't match",
-        .BadLength => "the data is damaged: its length doesn't match",
+/// What to say about `f`, which happened between `from` and `to`.
+priv fn Run.fault(mut r: Run, f: bgzip.stream.Fault, from: [u8], to: [u8]) -> Problem needs { std.sys.Host } {
+    let what = match f {
+        .Unknown => if r.a.strict { "not in gzip format" } else { "not in gzip or Zstandard format" },
+        .Truncated => "unexpected end of file",
+        .BadTrailer { checksum, length } => {
+            if checksum && length {
+                r.report(Problem { text: about(from, ": invalid compressed data--crc error"), weight: .Error, begun: true })
+            }
+            if length { "invalid compressed data--length error" } else { "invalid compressed data--crc error" }
+        }
         .SizeChanged => "the file changed while it was being read",
-        .Read { kind } => "can't read: ${kind.message()}",
-        .Write { kind: .BrokenPipe } => "",
-        .Write { kind } => "can't write: ${kind.message()}",
-        .Gzip { error } => gzip_text(error),
-        .Inflate { error } => inflate_text(error),
+        .Read { error } => error.message(),
+        .Write { error } => { return Problem { text: about(to, ": ${error.message()}"), weight: .Error, begun: true } }
+        .Stopped { signal } => { r.stopped = .Some(signal); return Problem { text: std.bytes.Bytes.new(), weight: .Error } }
+        .Gzip { error } => { return Problem { text: about(from, gzip_text(error)), weight: .Error } }
+        .Inflate { error } => if error is .Truncated { "unexpected end of file" } else { "invalid compressed data--format violated" },
         .Zstd { error } => zstd_text(error),
     }
+    Problem { text: about(from, ": $what"), weight: .Error, begun: true }
 }
 
 priv fn gzip_text(e: bgzip.gzip.Error) -> str {
     match e {
-        .NotGzip => "not in gzip format",
-        .BadMethod => "compressed with a method other than deflate",
-        .BadFlags => "the gzip header has flags this version doesn't know",
-        .BadHeaderChecksum => "the gzip header is damaged",
+        .NotGzip => ": not in gzip format",
+        .BadMethod { method } => ": unknown method $method -- not supported",
+        .BadFlags { flags } => if (flags & 0x20) != 0 { " is encrypted -- not supported" } else { " has flags 0x${hex(flags.to_u32(), 1)} -- not supported" },
+        .BadHeaderChecksum { stored, computed } => {
+            ": header checksum 0x${hex(stored.to_u32(), 4)} != computed checksum 0x${hex(computed.to_u32(), 4)}"
+        }
     }
 }
 
-priv fn inflate_text(e: bgzip.inflate.Error) -> str {
-    match e {
-        .Corrupt => "the data is damaged",
-        .Truncated => "the file ends too soon",
-    }
+priv fn hex(n: u32, width: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n.to_u64(), if n >= 16 && width < 2 { 2 } else { width }, .Lower)
+    out.into_str_lossy()
 }
 
-priv fn zstd_text(e: bgzip.zstd.Error) -> str {
+pub fn zstd_text(e: bgzip.zstd.Error) -> str {
     match e {
         .NotZstd => "not in Zstandard format",
-        .Corrupt => "the data is damaged",
-        .Truncated => "the file ends too soon",
+        .Corrupt => "invalid compressed data",
+        .Truncated => "unexpected end of file",
         .WindowTooLarge { size } => "needs a window of ${size >> 20} MiB; allow it with --memory ${64 - (size - 1).leading_zeros()}",
         .NeedsDictionary => "needs a dictionary, which isn't supported",
-        .BadChecksum => "the data is damaged: its checksum doesn't match",
+        .BadChecksum => "invalid compressed data--checksum error",
     }
 }
 
-/// `part` of `whole` in percent, to a tenth.
-priv fn percent(part: i64, whole: u64) -> str {
-    if whole == 0 { return "0.0%" }
-    let size = ((if part < 0 { 0 - part } else { part }).to_u64() * 1_000 + whole / 2) / whole
-    "${if part < 0 { "-" } else { "" }}${size / 10}.${size % 10}%"
-}
-
-priv fn report(name: str, packed: u64, plain: u64, note: str) needs { std.sys.Stdio } {
-    let saved = percent(plain.to_i64() - packed.to_i64(), plain)
-    std.sys.Stdio.eprintln("$name:\t$saved${if note == "" { "" } else { " -- $note" }}")
+/// How much smaller `packed` is than `plain`, as gzip shows it: `" 58.7%"`.
+priv fn percent(packed: u64, plain: u64) -> str {
+    if plain == 0 { return right("0.0%", 6) }
+    let saved = plain.to_i64() - packed.to_i64()
+    let size = ((if saved < 0 { 0 - saved } else { saved }).to_u64() * 1_000 + plain / 2) / plain
+    right("${if saved < 0 { "-" } else { "" }}${size / 10}.${size % 10}%", 6)
 }
 
 /// The table `-l` prints.
 priv struct List { packed: u64, plain: u64, files: u64 }
 
-priv fn List.add(mut l: List, packed: u64, plain: u64, name: str) needs { std.sys.Stdio } {
-    if l.files == 0 { print("         compressed        uncompressed  ratio uncompressed_name\n") }
-    l.row(packed, plain, name)
-    l.packed += packed
-    l.plain += plain
+priv fn List.add(mut l: List, a: bgzip.cli.Args, s: Sizes, mtime: u32, name: [u8]) needs { std.sys.Host } {
+    let line = std.bytes.Bytes.new()
+    if l.files == 0 && !a.quiet {
+        line.push_str("${if a.verbose { "method  crc     date  time  " } else { "" }}         compressed        uncompressed  ratio uncompressed_name\n")
+    }
+    if a.verbose {
+        line.push_str(if s.crc is .Some(_) { "defla " } else { "zstd  " })
+        if s.crc is .Some(c) { line.push_hex(c.to_u64(), 8, .Lower) } else { line.push_str("--------") }
+        let at = std.time.Timestamp { ns: mtime.to_i64() * 1_000_000_000 }
+        line.push_str(try { " ${std.time.format_civil(std.time.local(at)?, "%b %e %H:%M")} " } catch { _ => "              " })
+    }
+    row(mut line, s.packed, s.plain, s.overhead)
+    line.push_bytes(name)
+    line.push_str("\n")
+    let _ = try std.sys.Stdio.write_out(line.view_of())
+    l.packed += s.packed
+    l.plain += s.plain
     l.files += 1
 }
 
-priv fn List.row(_l: List, packed: u64, plain: u64, name: str) needs { std.sys.Stdio } {
-    print("${right("$packed", 19)} ${right("$plain", 19)} ${right(percent(plain.to_i64() - packed.to_i64(), plain), 6)} $name\n")
+priv fn List.totals(l: List, a: bgzip.cli.Args) needs { std.sys.Stdio } {
+    if a.quiet { return }
+    let line = std.bytes.Bytes.new()
+    if a.verbose { line.push_str(right("", 28)) }
+    row(mut line, l.packed, l.plain, 0)
+    line.push_str("(totals)\n")
+    let _ = try std.sys.Stdio.write_out(line.view_of())
 }
 
-priv fn right(s: str, width: u64) -> str {
+priv fn row(mut line: std.bytes.Bytes, packed: u64, plain: u64, overhead: u64) {
+    line.push_str("${right("$packed", 19)} ${right("$plain", 19)} ${percent(packed - overhead, plain)} ")
+}
+
+pub fn right(s: str, width: u64) -> str {
     let out = ""
     for _ in s.len()..std.num.max<u64>(width, s.len()) { out.push(" ") }
     out.push(s)
     out
 }
-
-priv fn print(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s)) }

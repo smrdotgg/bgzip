@@ -23,7 +23,7 @@ pub fn run(a: bgzip.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             std.sys.IoError { kind, .. } => .Some(kind.message()),
             _ => .Some("the round trip failed"),
         }
-        if result is .Some(why) { bgzip.files.complain(why); return 1 }
+        if result is .Some(why) { bgzip.files.complain(a.program, why); return 1 }
     }
     0
 }

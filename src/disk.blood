@@ -1,0 +1,63 @@
+/// Files by their raw names, their metadata, and signals that would leave a file half written.
+namespace bgzip.disk
+
+/// The one call `std` doesn't bind.
+pub extern service Owner {
+    fn fchown(fd: i32, owner: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+}
+/// An owner or group to leave alone.
+priv const SAME: u32 = 0xffff_ffff
+
+pub fn open(path: [u8], follow: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open_bytes(path, std.os.O_RDONLY | (if follow { 0 } else { std.os.o_nofollow() }), 0)?
+}
+
+/// Create a file that mustn't exist yet. Until its metadata is set, only its owner can read it.
+pub fn create(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+}
+
+pub fn kind(st: std.sys.CStat) -> u32 { std.sys.stat_mode(st).to_u32() & 0o170_000 }
+pub const FILE: u32 = 0o100_000
+pub const DIR: u32 = 0o040_000
+pub const LINK: u32 = 0o120_000
+
+/// Give the file `fd` the permissions, times and owner that `st` describes, as far as we may.
+/// The owner comes last, so that a file given away already has the right permissions.
+pub fn copy_metadata(fd: i32, st: std.sys.CStat, modified: std.os.Timespec) needs { std.os.Libc, Owner } {
+    let _ = try std.os.futimens(fd, std.os.FileTimes { access: std.sys.stat_atime(st), modified })
+    let _ = try Owner.fchown(fd, SAME, std.sys.stat_gid(st))
+    let _ = try std.os.fchmod(fd, std.sys.stat_mode(st).to_u32() & 0o777)
+    let _ = try Owner.fchown(fd, std.sys.stat_uid(st), SAME)
+}
+
+/// The names in a directory, in the order the system gives them.
+pub fn names(dir: [u8]) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno } {
+    let at = std.os.DirFd.open_dir_bytes(dir)?
+    defer std.os.DirFd.close_quiet(move at)
+    let found: Vec<Vec<u8>> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    while cursor.next(at, mut buf, 65_536)? is .Some(e) {
+        found.push(buf.view_of()[e.name_off..e.name_off + e.name_len].to_vec())
+    }
+    found
+}
+
+/// Take over the signals that ask the process to stop, so that a file being written can be
+/// removed first. Those the process was started to ignore stay ignored.
+pub fn watch() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals, std.sys.ProcSys } {
+    let signals: Vec<std.sys.Signal> = []
+    for s in [std.sys.Signal.Int, .Term, .Hup] {
+        let before = std.sys.ProcSys.signal(s.number(), std.os.SIG_IGN)
+        let _ = std.sys.ProcSys.signal(s.number(), before)
+        if before != std.os.SIG_IGN { signals.push(s) }
+    }
+    if signals.len() == 0 { return .None }
+    try { .Some(std.sys.Signals.open(signals)?) } catch { _ => .None }
+}
+
+/// End the process as `s` would have.
+pub fn die_of(s: std.sys.Signal) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), s.number())
+}

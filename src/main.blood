@@ -1,22 +1,39 @@
 namespace bgzip
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, bgzip.disk.Owner, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
 }
 
-priv fn start() -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
-    std.sys.Process.ignore_sigpipe()
-    let args = try { bgzip.cli.parse(std.os.args_bytes())? } catch {
+priv const LICENSE: str = "Copyright (c) 2026 Semere Tereffe
+This is free software under the MIT license: you may use, copy, change and pass it on,
+with this notice. It comes with no warranty of any kind.
+https://github.com/smrdotgg/bgzip
+"
+
+/// The command does what the name it was started with promises.
+priv fn start() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, bgzip.disk.Owner, std.tasks.Tasks } {
+    let path = if std.os.argv0_bytes() is .Some(p) { bgzip.cli.text(p.view_of()) } else { "bgzip" }
+    let name = std.path.file_name(path) ?? path
+    let gzip = name == "gzip" || name == "gunzip" || name == "zcat" || name == "gzcat"
+    let program = if gzip { "gzip" } else { "bgzip" }
+    let words: Vec<Vec<u8>> = []
+    if name == "gunzip" { words.push(std.bytes.of_str("-d")) }
+    if name == "zcat" || name == "gzcat" { words.push(std.bytes.of_str("-cd")) }
+    for w in std.os.args_bytes() { words.push(w.view_of().to_vec()) }
+    let variable: Option<Vec<u8>> = .None
+    if std.os.env_bytes("GZIP") is .Some(v) { variable = .Some(v.view_of().to_vec()) }
+    let args = try { bgzip.cli.parse(program, gzip, words, variable)? } catch {
         e => {
-            bgzip.files.complain(e.message)
-            std.sys.Stdio.eprintln("Try 'bgzip --help' for the options.")
+            bgzip.files.complain(program, e.message)
+            if e.hint { std.sys.Stdio.eprintln("Try `$program --help' for more information.") }
             return 1
         }
     }
     match args.mode {
-        .Help => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(bgzip.cli.HELP)); 0 }
-        .Version => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bgzip ${bgzip.cli.VERSION}\n")); 0 }
+        .Help => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(bgzip.cli.help(args))); 0 }
+        .Version => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$program (bgzip) ${bgzip.cli.VERSION}\n$LICENSE")); 0 }
+        .License => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(LICENSE)); 0 }
         .Bench => bgzip.bench.run(args),
-        _ => bgzip.files.run(args).code(),
+        _ => bgzip.files.run(args),
     }
 }

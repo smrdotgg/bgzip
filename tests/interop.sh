@@ -105,7 +105,7 @@ writing() {
             ok "$f as a file, $p threads" '[ "$("$bin" -dc -p$p $f | sum)" = "$(sum < mixed)" ]'
             ok "$f when the reader leaves, $p threads" '[ "$("$bin" -dc -p$p $f 2>/dev/null | head -c 9 | sum)" = "$(head -c 9 mixed | sum)" ]'
             [ ! -e /dev/full ] || ok "$f with no room, $p threads" \
-                'said=$("$bin" -dc -p$p $f 2>&1 >/dev/full); [ $? = 1 ] && [ "$(echo "$said" | grep -c "write: No space")" = 1 ]'
+                'said=$("$bin" -dc -p$p $f 2>&1 >/dev/full); [ $? = 1 ] && [ "$(echo "$said" | grep -c "stdout: No space")" = 1 ]'
         done
         for f in bad-m.gz bad-m.zst cut-m.gz cut-m.zst; do
             "$bin" -dc -p$p $f > "$f.$p" 2> "$f.$p.said"

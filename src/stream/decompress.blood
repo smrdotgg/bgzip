@@ -8,39 +8,88 @@ priv const ZSTD_OUT: u64 = 262_144
 /// An input buffer large enough for `decompress`.
 pub fn Input.for_decompress(fd: i32) -> Input { Input.new(fd, IN_BUF) }
 
-/// How a stream ended.
-@derive(Copy, Eq, Show)
-pub enum End {
-    Clean
-    /// Something that is neither format follows the data. It was ignored, as gzip does.
-    TrailingGarbage
+/// What to expect of the input, and how to go about it.
+@derive(Copy)
+pub struct Reading {
+    pub gzip: bool = true
+    pub zstd: bool = true
+    /// The largest window a Zstandard frame may need, as a power of two.
+    pub window_log: u64 = bgzip.zstd.DEFAULT_WINDOW_LOG
+    /// Whether another thread does the writing.
+    pub threaded: bool = false
 }
 
-/// The format of the data at the start of `input`, if it's one we know.
-pub fn detect(mut input: Input) -> Option<Format> needs { std.os.Libc } fails { Fault } {
+/// What was learned about a stream on the way.
+pub struct End {
+    /// Something that is neither format follows the data. It was ignored, as gzip does.
+    pub garbage: bool = false
+    pub format: Format = .Gzip
+    /// The checksum of the last gzip member.
+    pub crc: u32 = 0
+    /// Bytes that gzip headers and trailers took.
+    pub overhead: u64 = 0
+}
+
+/// What a stream says about itself at its start.
+pub struct Start {
+    pub format: Format
+    /// Of the first gzip member.
+    pub name: Option<Vec<u8>> = .None
+    pub mtime: u32 = 0
+    pub extra: u64 = 0
+}
+
+/// Look at the start of `input` without using it up.
+pub fn start(mut input: Input, how: Reading) -> Start needs { std.os.Libc } fails { Fault } {
+    let .Some(format) = detect(mut input, how)? else {
+        // Nothing at all is short rather than foreign, as is a lone first byte.
+        let have = input.len - input.at
+        if have == 0 || (have == 1 && how.gzip && input.buf[input.at] == bgzip.gzip.MAGIC_0) { fail .Truncated }
+        fail .Unknown
+    }
+    if format is .Zstd { return Start { format } }
+    let h = header(mut input)?
+    Start { format, name: h.name, mtime: h.mtime, extra: h.extra }
+}
+
+/// The gzip header at the start of `input`, which stays there.
+priv fn header(mut input: Input) -> bgzip.gzip.Header needs { std.os.Libc } fails { Fault } {
+    loop {
+        let found = try { bgzip.gzip.parse_header(input.buf.view_of()[input.at..input.len])? } catch {
+            e => fail .Gzip { error: e }
+        }
+        if found is .Some(h) { return h }
+        let have = input.len - input.at
+        if input.ended || have == input.buf.len() { fail .Truncated }
+        input.need(have + 1)?
+    }
+}
+
+/// The format of the data at the start of `input`, if it's one to expect.
+priv fn detect(mut input: Input, how: Reading) -> Option<Format> needs { std.os.Libc } fails { Fault } {
     input.need(4)?
     let data = input.buf.view_of()[input.at..input.len]
-    if data.len() >= 2 && data[0] == bgzip.gzip.MAGIC_0 && data[1] == bgzip.gzip.MAGIC_1 { return .Some(.Gzip) }
-    if data.len() < 4 { return .None }
+    if how.gzip && data.len() >= 2 && data[0] == bgzip.gzip.MAGIC_0 && data[1] == bgzip.gzip.MAGIC_1 { return .Some(.Gzip) }
+    if !how.zstd || data.len() < 4 { return .None }
     let word = std.bytes.load_u32_le(data, 0)
     if word == bgzip.zstd.MAGIC || (word & 0xffff_fff0) == bgzip.zstd.SKIPPABLE { return .Some(.Zstd) }
     .None
 }
 
-/// Decompress all of `input`. With `threaded`, another thread does the writing.
+/// Decompress all of `input`.
 pub fn decompress(
-    mut input: Input, mut output: Output, window_log: u64, threaded: bool,
-) -> End needs { std.os.Libc, std.tasks.Tasks } fails { Fault } {
-    let .Some(fd) = output.fd else { return decode(mut input, mut output, window_log)? }
-    if !threaded { return decode(mut input, mut output, window_log)? }
+    mut input: Input, mut output: Output, how: Reading,
+) -> End needs { std.os.Libc, std.sys.Signals, std.tasks.Tasks } fails { Fault } {
+    let .Some(fd) = output.fd else { return decode(mut input, mut output, how)? }
+    if !how.threaded { return decode(mut input, mut output, how)? }
     let full: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
     let spare: std.sync.Channel<Piece> = std.sync.Channel.new<Piece>(PIECES)
     for _ in 0..PIECES { let _ = spare.send(Piece { data: [], len: 0 }) }
     let total: u64 = 0
     let result: Result<End, Fault> = scope {
         let writer = fork { write_pieces(fd, full, spare)? }
-        let piped = Output { fd: .None, total: 0, pipe: .Some(Pipe { full, spare }) }
-        let decoded: Result<End, Fault> = try { .Ok(decode(mut input, mut piped, window_log)?) } catch { e => .Err(e) }
+        let piped = Output { fd: .None, total: 0, pipe: .Some(Pipe { full, spare }), watch: output.watch }
+        let decoded: Result<End, Fault> = try { .Ok(decode(mut input, mut piped, how)?) } catch { e => .Err(e) }
         total = piped.total
         full.close()
         // If both failed, writing did so first.
@@ -55,25 +104,22 @@ pub fn decompress(
     match result { .Ok(end) => end, .Err(e) => fail e }
 }
 
-priv fn decode(mut input: Input, mut output: Output, window_log: u64) -> End needs { std.os.Libc } fails { Fault } {
-    let .Some(first) = detect(mut input)? else {
-        // A stream cut inside its first four bytes is short rather than foreign.
-        if input.ended && input.len == input.at { fail .Truncated }
-        fail .Unknown
-    }
+priv fn decode(mut input: Input, mut output: Output, how: Reading) -> End needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    let first = start(mut input, how)?.format
     let gunzip: Vec<bgzip.inflate.Decoder> = []
     let unzstd: Vec<bgzip.zstd.Decoder> = []
     let out: Vec<u8> = []
     let format = first
+    let end = End { format }
     loop {
         match format {
             .Gzip => {
                 if gunzip.len() == 0 { gunzip.push(bgzip.inflate.Decoder.new()) }
-                gzip_member(mut gunzip[0], mut input, mut output)?
+                gzip_member(mut gunzip[0], mut input, mut output, mut end)?
             }
             .Zstd => {
                 if unzstd.len() == 0 { unzstd.push(bgzip.zstd.Decoder.new()) }
-                zstd_frame(mut unzstd[0], mut input, mut output, mut out, window_log)?
+                zstd_frame(mut unzstd[0], mut input, mut output, mut out, how.window_log)?
             }
         }
         // Tapes and some tools pad with zeros.
@@ -82,34 +128,38 @@ priv fn decode(mut input: Input, mut output: Output, window_log: u64) -> End nee
             while input.at < input.len && input.buf[input.at] == 0 { input.at += 1 }
             if input.at < input.len || input.ended { break }
         }
-        if input.at == input.len { return .Clean }
-        let .Some(next) = detect(mut input)? else { return .TrailingGarbage }
+        if input.at == input.len { return end }
+        let .Some(next) = detect(mut input, how)? else { end.garbage = true; return end }
         format = next
     }
 }
 
-priv fn gzip_member(
-    mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output,
-) needs { std.os.Libc } fails { Fault } {
-    loop {
-        let header = try { bgzip.gzip.parse_header(input.buf.view_of()[input.at..input.len])? } catch {
-            e => fail .Gzip { error: e }
-        }
-        if header is .Some(h) {
-            input.at += h.len
-            break
-        }
-        let have = input.len - input.at
-        if input.ended || have == input.buf.len() { fail .Truncated }
-        input.need(have + 1)?
+/// Copy `input` to `output` as it is, from the start, after `start` found it `Unknown`.
+pub fn copy(mut input: Input, mut output: Output) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    while input.at < input.len {
+        output.write(input.buf.view_of()[input.at..input.len])?
+        input.at = input.len
+        input.need(1)?
     }
+}
+
+priv fn gzip_member(
+    mut d: bgzip.inflate.Decoder, mut input: Input, mut output: Output, mut end: End,
+) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    let head = header(mut input)?.len
+    input.at += head
+    end.overhead += head + 8
     d.reset()
     let crc: u32 = 0
     let size: u64 = 0
     loop {
         let data = input.buf.view_of()[0..input.len]
         let status = try { d.run(data, mut input.at, input.ended)? } catch {
-            e => fail .Inflate { error: e }
+            e => {
+                // Whatever comes before the damage may still be of use.
+                output.write(d.fresh())?
+                fail .Inflate { error: e }
+            }
         }
         crc = std.hash.crc32_from(crc, d.fresh())
         size += d.fresh().len()
@@ -125,13 +175,15 @@ priv fn gzip_member(
     let want = std.bytes.load_u32_le(input.buf, input.at)
     let want_size = std.bytes.load_u32_le(input.buf, input.at + 4)
     input.at += 8
-    if crc != want { fail .BadChecksum }
-    if (size & 0xffff_ffff) != want_size.to_u64() { fail .BadLength }
+    let checksum = crc != want
+    let length = (size & 0xffff_ffff) != want_size.to_u64()
+    if checksum || length { fail .BadTrailer { checksum, length } }
+    end.crc = crc
 }
 
 priv fn zstd_frame(
     mut d: bgzip.zstd.Decoder, mut input: Input, mut output: Output, mut out: Vec<u8>, window_log: u64,
-) needs { std.os.Libc } fails { Fault } {
+) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
     loop {
         let start = try { bgzip.zstd.parse_frame(input.buf.view_of()[input.at..input.len])? } catch {
             e => fail .Zstd { error: e }

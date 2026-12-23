@@ -10,14 +10,14 @@ pub enum Fault {
     Unknown
     /// The data ends too soon.
     Truncated
-    /// A gzip member's bytes don't match its checksum.
-    BadChecksum
-    /// A gzip member's size isn't what its trailer says.
-    BadLength
+    /// A gzip member isn't what its trailer says.
+    BadTrailer { checksum: bool, length: bool }
     /// The input grew or shrank while it was being compressed.
     SizeChanged
-    Read { kind: std.sys.IoKind }
-    Write { kind: std.sys.IoKind }
+    Read { error: std.os.Errno }
+    Write { error: std.os.Errno }
+    /// The process was asked to end.
+    Stopped { signal: std.sys.Signal }
     Gzip { error: bgzip.gzip.Error }
     Inflate { error: bgzip.inflate.Error }
     Zstd { error: bgzip.zstd.Error }
@@ -43,9 +43,9 @@ pub fn Input.new(fd: i32, capacity: u64) -> Input {
 priv fn read_once(fd: i32, mut into: [u8]) -> u64 needs { std.os.Libc } fails { Fault } {
     loop {
         let got = try { std.os.Libc.read(fd, mut into)? } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                fail .Read { kind: std.sys.io_of(code, "").kind }
+            e => {
+                if e.code == std.os.EINTR { continue }
+                fail .Read { error: e }
             }
         }
         return got.to_u64()
@@ -90,6 +90,8 @@ pub struct Output {
     pub total: u64
     /// The way to the thread that writes, if there is one.
     priv pipe: Option<Pipe>
+    /// Signals to stop for.
+    priv watch: Option<view std.sys.SignalWatcher>
 }
 
 /// Data on its way to a writing thread, and the buffers it came in on their way back.
@@ -102,9 +104,15 @@ priv struct Piece { data: Vec<u8>, len: u64 }
 priv const PIECE: u64 = 393_216
 priv const PIECES: u64 = 3
 
-pub fn Output.new(fd: Option<i32>) -> Output { Output { fd, total: 0, pipe: .None } }
+pub fn Output.new(fd: Option<i32>, watch: Option<view std.sys.SignalWatcher>) -> Output {
+    Output { fd, total: 0, pipe: .None, watch }
+}
 
-pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc } fails { Fault } {
+pub fn Output.write(mut o: Output, data: [u8]) needs { std.os.Libc, std.sys.Signals } fails { Fault } {
+    if o.watch is .Some(w) {
+        let came = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
+        if came is .Some(signal) { fail .Stopped { signal } }
+    }
     o.total += data.len()
     if o.pipe is .Some(p) {
         p.put(data)?
@@ -117,9 +125,9 @@ priv fn write_all(fd: i32, data: [u8]) needs { std.os.Libc } fails { Fault } {
     let at: u64 = 0
     while at < data.len() {
         at += try { std.os.Libc.write(fd, data[at..data.len()])?.to_u64() } catch {
-            std.os.Errno { code } => {
-                if code == std.os.EINTR { continue }
-                fail .Write { kind: std.sys.io_of(code, "").kind }
+            e => {
+                if e.code == std.os.EINTR { continue }
+                fail .Write { error: e }
             }
         }
     }
@@ -130,7 +138,7 @@ priv fn Pipe.put(p: Pipe, data: [u8]) fails { Fault } {
     let at: u64 = 0
     while at < data.len() {
         // No more buffers come back once the writer has failed. Its own fault is the one to report.
-        let piece = try { p.spare.recv()? } catch { _ => fail .Write { kind: .BrokenPipe } }
+        let piece = try { p.spare.recv()? } catch { _ => fail .Write { error: std.os.Errno { code: std.os.EPIPE } } }
         if piece.data.len() == 0 { piece.data = std.Vec.zeroed_u8(PIECE) }
         piece.len = std.num.min<u64>(data.len() - at, PIECE)
         let _ = std.slice.copy_bytes(mut piece.data[0..piece.len], data[at..at + piece.len])
