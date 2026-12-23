@@ -50,15 +50,16 @@ gzip has levels 0 to 9 and Zstandard 1 to 12. Compression uses every CPU, or as 
 
 ## Benchmarks
 
+<!-- benchmarks: written by bench/report.py -->
 Speeds are in MB/s of uncompressed data, on the 212 MB
 [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia), on GitHub's runners with
-4 CPUs: an AMD EPYC 9V74 (x86) and a Neoverse N2 (ARM).
+4 CPUs: AMD EPYC 9V74 80-Core Processor (x86) and Neoverse-N2 (ARM).
 
 **Compressing**
 
-| | Size | x86, 1 thread | x86, 4 CPUs | ARM, 1 thread | ARM, 4 CPUs |
+|  | Size | x86, 1 thread | x86, 4 CPUs | ARM, 1 thread | ARM, 4 CPUs |
 |---|---:|---:|---:|---:|---:|
-| GNU gzip -6 | 68.2 MB | 29 | | 35 | |
+| GNU gzip -6 | 68.2 MB | 29 |  | 35 |  |
 | pigz -6 | 68.2 MB | 31 | 99 | 37 | 144 |
 | **bgzip -6** | 67.5 MB | 73 | 205 | 84 | 326 |
 | zstd -3 | 66.5 MB | 239 | 470 | 163 | 601 |
@@ -66,7 +67,7 @@ Speeds are in MB/s of uncompressed data, on the 212 MB
 
 **Uncompressing**
 
-| | x86 | ARM |
+|  | x86 | ARM |
 |---|---:|---:|
 | GNU gzip | 193 | 209 |
 | pigz | 361 | 430 |
@@ -78,7 +79,7 @@ The best C libraries are still faster. This is bgzip's speed as a share of libde
 in memory on one thread, with its output size next to theirs. It comes from other runners of the
 same kinds:
 
-| | Size | Compress, x86 | ARM | Uncompress, x86 | ARM |
+|  | Size | Compress, x86 | ARM | Uncompress, x86 | ARM |
 |---|---:|---:|---:|---:|---:|
 | gzip -1 | +0.72% | 82% | 91% | 76% | 84% |
 | gzip -6 | −0.02% | 63% | 73% | 74% | 81% |
@@ -88,6 +89,7 @@ same kinds:
 | zstd -6 | +0.43% | 61% | 69% | 78% | 92% |
 | zstd -9 | +0.37% | 55% | 57% | 79% | 88% |
 | zstd -12 | +0.36% | 54% | 63% | 77% | 88% |
+<!-- end of benchmarks -->
 
 [All results](bench/results.md) has the other levels, the versions and the method. To repeat them,
 run the [Bench workflow](.github/workflows/bench.yml) in a fork, or time a file of your own with

@@ -2,56 +2,14 @@
 
 From [this run](https://github.com/smrdotgg/bgzip/actions/runs/51220817206) of the
 [Bench workflow](../.github/workflows/bench.yml) on GitHub's runners, 23 December 2026. The file is
-the Silesia corpus as one tar archive, 211,957,760 bytes. Every number is the best of three rounds in
-which the tools take turns. Runners are shared machines, so differences of a few percent mean
-nothing. Only compare numbers within one table: each table comes from a different machine.
+the Silesia corpus as one tar archive, 211,957,760 bytes. Every number is the best of several
+rounds in which the tools take turns. Runners are shared machines, so differences of a few percent
+mean nothing. Only compare numbers within one table: each table comes from a different machine.
 
 ## Whole commands
 
 Each command reads a file and writes to a file in memory. `×` is relative to the first tool of the
 same level. When uncompressing, pigz and zstd use extra threads for reading and writing.
-
-### aarch64, Neoverse-N2
-
-4 CPUs; gzip 1.12, pigz 2.8, Zstandard CLI (64-bit) v1.5.7, by Yann Collet, bgzip 0.1.0
-
-| gzip | threads | tool | size | MB/s | |
-|---|---|---|---:|---:|---:|
-| -1 | 1 | GNU gzip | 77,388,554 | 90 | 1.00× |
-| -1 | 1 | pigz | 77,281,792 | 113 | 1.25× |
-| -1 | 1 | bgzip | 74,037,581 | 221 | 2.45× |
-| -1 | all | pigz | 77,188,223 | 421 | 4.67× |
-| -1 | all | bgzip | 74,037,581 | 846 | 9.38× |
-| -6 | 1 | GNU gzip | 68,238,516 | 35 | 1.00× |
-| -6 | 1 | pigz | 68,246,969 | 37 | 1.06× |
-| -6 | 1 | bgzip | 67,496,021 | 84 | 2.42× |
-| -6 | all | pigz | 68,246,969 | 144 | 4.14× |
-| -6 | all | bgzip | 67,496,021 | 326 | 9.37× |
-| -9 | 1 | GNU gzip | 67,651,205 | 14 | 1.00× |
-| -9 | 1 | pigz | 67,666,170 | 15 | 1.04× |
-| -9 | 1 | bgzip | 66,708,259 | 37 | 2.60× |
-| -9 | all | pigz | 67,666,170 | 59 | 4.11× |
-| -9 | all | bgzip | 66,708,259 | 146 | 10.22× |
-| -d |  | GNU gzip |  | 209 | 1.00× |
-| -d |  | pigz |  | 430 | 2.05× |
-| -d |  | bgzip |  | 705 | 3.36× |
-
-| zstd | threads | tool | size | MB/s | |
-|---|---|---|---:|---:|---:|
-| -1 | 1 | zstd | 73,206,785 | 418 | 1.00× |
-| -1 | 1 | bgzip | 73,369,674 | 347 | 0.83× |
-| -1 | all | zstd | 73,292,046 | 1284 | 3.07× |
-| -1 | all | bgzip | 73,369,674 | 1264 | 3.03× |
-| -3 | 1 | zstd | 66,497,695 | 163 | 1.00× |
-| -3 | 1 | bgzip | 66,632,047 | 153 | 0.94× |
-| -3 | all | zstd | 66,217,816 | 601 | 3.69× |
-| -3 | all | bgzip | 66,632,047 | 515 | 3.16× |
-| -9 | 1 | zstd | 59,249,114 | 49 | 1.00× |
-| -9 | 1 | bgzip | 59,362,437 | 27 | 0.56× |
-| -9 | all | zstd | 59,183,787 | 174 | 3.54× |
-| -9 | all | bgzip | 59,362,437 | 93 | 1.88× |
-| -d |  | zstd |  | 966 | 1.00× |
-| -d |  | bgzip |  | 708 | 0.73× |
 
 ### x86_64, AMD EPYC 9V74 80-Core Processor
 
@@ -94,6 +52,48 @@ same level. When uncompressing, pigz and zstd use extra threads for reading and 
 | -9 | all | bgzip | 59,362,437 | 79 | 1.23× |
 | -d |  | zstd |  | 1031 | 1.00× |
 | -d |  | bgzip |  | 705 | 0.68× |
+
+### aarch64, Neoverse-N2
+
+4 CPUs; gzip 1.12, pigz 2.8, Zstandard CLI (64-bit) v1.5.7, by Yann Collet, bgzip 0.1.0
+
+| gzip | threads | tool | size | MB/s | |
+|---|---|---|---:|---:|---:|
+| -1 | 1 | GNU gzip | 77,388,554 | 90 | 1.00× |
+| -1 | 1 | pigz | 77,281,792 | 113 | 1.25× |
+| -1 | 1 | bgzip | 74,037,581 | 221 | 2.45× |
+| -1 | all | pigz | 77,188,223 | 421 | 4.67× |
+| -1 | all | bgzip | 74,037,581 | 846 | 9.38× |
+| -6 | 1 | GNU gzip | 68,238,516 | 35 | 1.00× |
+| -6 | 1 | pigz | 68,246,969 | 37 | 1.06× |
+| -6 | 1 | bgzip | 67,496,021 | 84 | 2.42× |
+| -6 | all | pigz | 68,246,969 | 144 | 4.14× |
+| -6 | all | bgzip | 67,496,021 | 326 | 9.37× |
+| -9 | 1 | GNU gzip | 67,651,205 | 14 | 1.00× |
+| -9 | 1 | pigz | 67,666,170 | 15 | 1.04× |
+| -9 | 1 | bgzip | 66,708,259 | 37 | 2.60× |
+| -9 | all | pigz | 67,666,170 | 59 | 4.11× |
+| -9 | all | bgzip | 66,708,259 | 146 | 10.22× |
+| -d |  | GNU gzip |  | 209 | 1.00× |
+| -d |  | pigz |  | 430 | 2.05× |
+| -d |  | bgzip |  | 705 | 3.36× |
+
+| zstd | threads | tool | size | MB/s | |
+|---|---|---|---:|---:|---:|
+| -1 | 1 | zstd | 73,206,785 | 418 | 1.00× |
+| -1 | 1 | bgzip | 73,369,674 | 347 | 0.83× |
+| -1 | all | zstd | 73,292,046 | 1284 | 3.07× |
+| -1 | all | bgzip | 73,369,674 | 1264 | 3.03× |
+| -3 | 1 | zstd | 66,497,695 | 163 | 1.00× |
+| -3 | 1 | bgzip | 66,632,047 | 153 | 0.94× |
+| -3 | all | zstd | 66,217,816 | 601 | 3.69× |
+| -3 | all | bgzip | 66,632,047 | 515 | 3.16× |
+| -9 | 1 | zstd | 59,249,114 | 49 | 1.00× |
+| -9 | 1 | bgzip | 59,362,437 | 27 | 0.56× |
+| -9 | all | zstd | 59,183,787 | 174 | 3.54× |
+| -9 | all | bgzip | 59,362,437 | 93 | 1.88× |
+| -d |  | zstd |  | 966 | 1.00× |
+| -d |  | bgzip |  | 708 | 0.73× |
 
 ## Libraries
 
