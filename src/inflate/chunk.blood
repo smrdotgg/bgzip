@@ -54,7 +54,8 @@ priv fn Pile.add(mut p: Pile, more: [u8]) {
 }
 
 priv fn Pile.reserve(mut p: Pile, size: u64) {
-    if p.data.len() < size { p.data.resize_u8(std.num.max<u64>(size, 2 * p.data.len()), 0) }
+    // By little more than it takes: all of it is written to, which costs time even if it's never used.
+    if p.data.len() < size { p.data.resize_u8(size + size / 4, 0) }
 }
 
 priv fn Pile.all(p: Pile) -> [u8] { p.data.view_of()[0..p.len] }
@@ -224,32 +225,50 @@ priv fn has_whole_precode(data: [u8], bit: u64) -> bool {
     sum == 128
 }
 
-/// Turn the units in `marked[from..]` into bytes, `before` being what comes before them all.
+/// What each unit stands for, `before` being what comes before the chunk.
+priv fn meanings(before: [u8]) -> [u8; 65_536] {
+    let table = [0u8; 65_536]
+    for i in 0..256u64 { table[i] = i.to_u8() }
+    let _ = std.slice.copy_bytes(mut table[MARK..MARK + WINDOW], before)
+    table
+}
+
+/// Turn the units in `marked[from..]` into the bytes they stand for.
 @overflow(wrap)
-priv fn replace(marked: [u8], from: u64, before: [u8], mut out: [u8]) {
-    if before.len() != WINDOW { return }
+priv fn replace(marked: [u8], from: u64, table: [u8; 65_536], mut out: [u8]) {
     let n = out.len()
     let i: u64 = 0
-    while i < n {
-        if i + 8 <= n {
-            let a = std.bytes.load_u64_le(marked, from + 2 * i)
-            let b = std.bytes.load_u64_le(marked, from + 2 * i + 8)
-            if ((a | b) & 0x8000_8000_8000_8000) == 0 {
-                a = (a | (a >> 8)) & 0x0000_ffff_0000_ffff
-                b = (b | (b >> 8)) & 0x0000_ffff_0000_ffff
-                std.bytes.store_u32_le_slice(mut out, i, ((a | (a >> 16)) & 0xffff_ffff).to_u32())
-                std.bytes.store_u32_le_slice(mut out, i + 4, ((b | (b >> 16)) & 0xffff_ffff).to_u32())
-                i += 8
-                continue
-            }
+    // Marks come in long stretches with few gaps, and so does what's free of them.
+    while i + 32 <= n {
+        let marks: u64 = 0
+        for k in 0..8u64 { marks |= std.bytes.load_u64_le(marked, from + 2 * i + 8 * k) }
+        let free = (marks & 0x8000_8000_8000_8000) == 0
+        for k in 0..8u64 {
+            let four = std.bytes.load_u64_le(marked, from + 2 * i + 8 * k)
+            let bytes = if free { narrowed(four) } else { looked_up(four, table) }
+            std.bytes.store_u32_le_slice(mut out, i + 4 * k, bytes)
         }
-        let to = std.num.min<u64>(i + 8, n)
-        while i < to {
-            let unit = std.bytes.load_u16_le(marked, from + 2 * i).to_u64()
-            out[i] = if unit >= MARK { before[unit & (WINDOW - 1)] } else { unit.to_u8() }
-            i += 1
-        }
+        i += 32
     }
+    while i < n {
+        out[i] = table[std.bytes.load_u16_le(marked, from + 2 * i).to_u64() & 0xffff]
+        i += 1
+    }
+}
+
+/// The low bytes of four units.
+@inline(always)
+@overflow(wrap)
+priv fn narrowed(four: u64) -> u32 {
+    let two = (four | (four >> 8)) & 0x0000_ffff_0000_ffff
+    ((two | (two >> 16)) & 0xffff_ffff).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn looked_up(four: u64, table: [u8; 65_536]) -> u32 {
+    table[four & 0xffff].to_u32() | (table[(four >> 16) & 0xffff].to_u32() << 8)
+        | (table[(four >> 32) & 0xffff].to_u32() << 16) | (table[four >> 48].to_u32() << 24)
 }
 
 /// The last 32 KiB of what comes before the chunk and its output together.
@@ -259,7 +278,7 @@ pub fn Chunk.history(c: Chunk) -> Vec<u8> {
     let units = std.num.min<u64>(c.marked.len / 2, WINDOW - plain)
     let old = WINDOW - plain - units
     let _ = std.slice.copy_bytes(mut out[0..old], c.before[WINDOW - old..WINDOW])
-    replace(c.marked.data, c.marked.len - 2 * units, c.before, mut out[old..old + units])
+    replace(c.marked.data, c.marked.len - 2 * units, meanings(c.before), mut out[old..old + units])
     let _ = std.slice.copy_bytes(mut out[old + units..WINDOW], c.plain.data[c.plain.len - plain..c.plain.len])
     out
 }
@@ -269,6 +288,6 @@ pub fn Chunk.resolve(mut c: Chunk) {
     let n = c.marked.len / 2
     c.resolved.reserve(n)
     c.resolved.len = n
-    replace(c.marked.data, 0, c.before, mut c.resolved.data[0..n])
+    replace(c.marked.data, 0, meanings(c.before), mut c.resolved.data[0..n])
     c.crc = bgzip.gzip.joined_crc(std.hash.crc32(c.resolved.all()), c.plain_crc, c.plain.len)
 }
