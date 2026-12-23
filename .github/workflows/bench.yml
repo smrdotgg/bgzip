@@ -6,7 +6,7 @@ on:
         description: Formats and levels
         default: d1 d6 d9 z1 z3 z6 z9
       base:
-        description: Also build and time this commit
+        description: Other branches or commits to build and time too
         default: ""
       flags:
         description: Extra flags for blood build
@@ -66,17 +66,18 @@ jobs:
       - name: Build
         run: |
           blood build $FLAGS -o build/bgzip
-          if [ -n "$BASE" ]; then
-            git worktree add ../base "$BASE"
-            (cd ../base && blood build -o "$GITHUB_WORKSPACE/build/base")
-          fi
+          for ref in $BASE; do
+            commit=$(git rev-parse --verify -q "origin/$ref" || git rev-parse --verify "$ref")
+            git worktree add --detach "../other/$ref" "$commit"
+            (cd "../other/$ref" && blood build $FLAGS -o "$GITHUB_WORKSPACE/build/other-$ref")
+          done
       - name: Time
         run: |
           names=$(printf '%s\n' $NAMES | grep -xE "$PART" | xargs || true)
           [ -n "$names" ] || exit 0
           file=bench/corpus/silesia.tar
           tools=("bgzip=build/bgzip -b OPTIONS $file")
-          [ -z "$BASE" ] || tools+=("base=build/base -b OPTIONS $file")
+          for ref in $BASE; do tools+=("$ref=build/other-$ref -b OPTIONS $file"); done
           tools+=("C=bench/rivals/rivals $file NAME")
           { echo "### $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
             python3 bench/bench.py --rounds "$ROUNDS" $names -- "${tools[@]}"; } | tee result.md
