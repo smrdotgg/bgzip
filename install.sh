@@ -3,7 +3,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/smrdotgg/bgzip/main/install.sh | sh
 #
 # BGZIP_DIR      where to put it (default: ~/.local/bin)
-# BGZIP_VERSION  a release such as v0.1.0 (default: the latest)
+# BGZIP_VERSION  a release such as v0.2.0 (default: the latest)
 set -eu
 
 repo=https://github.com/smrdotgg/bgzip

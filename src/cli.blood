@@ -1,7 +1,7 @@
 /// The command line: options as gzip and pigz spell them, plus `--zstd`.
 namespace bgzip.cli
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 pub const HELP: str = "Usage: bgzip [OPTION]... [FILE]...
 Compress or uncompress FILEs in place, as gzip (default) or Zstandard.
