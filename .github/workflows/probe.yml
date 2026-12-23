@@ -7,7 +7,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - {uses: actions/checkout@v4, with: {fetch-depth: 0}}
       - uses: ./.github/actions/setup-blood
       - uses: actions/cache/restore@v4
         with: {path: bench/corpus, key: silesia-1, fail-on-cache-miss: true}
