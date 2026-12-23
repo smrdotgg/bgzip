@@ -63,14 +63,7 @@ jobs:
           path: bench/rivals
           key: rivals-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
       - run: bench/fetch.sh rivals
-      - name: Build
-        run: |
-          blood build $FLAGS -o build/bgzip
-          for ref in $BASE; do
-            commit=$(git rev-parse --verify -q "origin/$ref" || git rev-parse --verify "$ref")
-            git worktree add --detach "../other/$ref" "$commit"
-            (cd "../other/$ref" && blood build $FLAGS -o "$GITHUB_WORKSPACE/build/other-$ref")
-          done
+      - run: bench/build.sh
       - name: Time
         run: |
           names=$(printf '%s\n' $NAMES | grep -xE "$PART" | xargs || true)
@@ -99,9 +92,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
+      BASE: ${{ inputs.base }}
+      FLAGS: ${{ inputs.flags }}
       ROUNDS: ${{ inputs.rounds }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup-blood
       - uses: ./.github/actions/setup-rivals
       - uses: actions/cache/restore@v4
@@ -114,10 +111,12 @@ jobs:
           path: bench/rivals
           key: rivals-${{ runner.arch }}-${{ hashFiles('bench/fetch.sh', 'bench/rivals.c') }}
       - run: bench/fetch.sh rivals
-      - run: blood build -o build/bgzip
+      - run: bench/build.sh
       - run: |
+          also=()
+          for ref in $BASE; do also+=(--also "$ref=build/other-$ref"); done
           { echo "### Commands, $(uname -m), $(lscpu | sed -n 's/^Model name: *//p' | head -1)"; echo
-            python3 bench/commands.py --rounds "$ROUNDS" bench/corpus/silesia.tar; } | tee result.md
+            python3 bench/commands.py --rounds "$ROUNDS" "${also[@]}" bench/corpus/silesia.tar; } | tee result.md
           cat result.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
